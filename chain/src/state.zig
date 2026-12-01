@@ -29,6 +29,8 @@
 //!   spent         txid ‖ vout (u32 BE) → spending txid (bytes)        derived: the first held spender not rejected
 //!   broadcasts    txid → broadcast record                             the broadcast each unproven transaction
 //!                                                                     has registered (below)
+//!   watchTx       txid ‖ watcher id → null                            the node's watchers (below): who is told
+//!                                                                     when the transaction changes
 //!
 //! **Every unproven transaction at rest has a registered broadcast**: a
 //! transaction is in `unproven` only while `broadcasts` holds a record for
@@ -40,8 +42,20 @@
 //! 0.22.0 (David 2026-11-11): a status into the state means only REJECTED (the transaction is
 //! invalid) or a proof; the broadcaster's intermediate statuses stay in the host. Proven or
 //! rejected, the record goes: the transaction no longer awaits anything; a reorg that turns it back
-//! to unproven registers its broadcast again (`blockChanged`). skein next (SPEC 6): no watchers —
-//! nobody is answered from the chain state; every state change is a fact the chain app emits.
+//! to unproven registers its broadcast again (`blockChanged`). The broadcast record carries no
+//! watchers; every state change is a fact the chain app emits.
+//!
+//! **Watchers** (skein next, step 1: the chain app as the install's one node): an instance that
+//! registers a transaction with the node watches it. The node keeps who watches what in `watchTx`,
+//! one row per transaction and watcher: key txid ‖ the watcher id `<handle>/<callback>` (its bytes,
+//! no length prefix — the txid is fixed length, so a txid's rows are exactly the keys it prefixes),
+//! value null. `addWatchTx` adds a row (and says whether it is new), `watches` asks for one,
+//! `watchersOf` lists a transaction's watchers. The id is opaque here: the chain app builds it and
+//! tells each watcher, after it saves, the changes of the transactions it watches. Rows are never
+//! removed (there is no unwatch). Watching an output is not here.
+//! `watchTx` is the one map `save` leaves out of the record while it is empty: a chain state that
+//! never watches (every instance with its own chain app) saves byte for byte as before the map
+//! existed, and a record without it opens with no watchers — no `shape` change, no migration.
 //!
 //! Status is computed from the records, never stored: proven (its linkage's block
 //! is on our best chain), rejected (a settlement record in `rejected`), else
@@ -85,7 +99,10 @@ const Value = cbor.Value;
 
 pub const Network = chain_mod.Network;
 
-pub const map_names = [_][]const u8{ "headers", "heights", "txs", "proofs", "proofHeights", "rejected", "unproven", "spent", "broadcasts", "parked" };
+pub const map_names = [_][]const u8{ "headers", "heights", "txs", "proofs", "proofHeights", "rejected", "unproven", "spent", "broadcasts", "parked", "watchTx" };
+
+/// The map `save` leaves out of the record while it is empty (the module doc, "Watchers").
+const omitted_when_empty = "watchTx";
 
 pub const Status = enum { proven, unproven, rejected };
 
@@ -191,18 +208,21 @@ pub const State = struct {
         return .{ .arena = self.arena, .store = self.store, .headers = self.map("headers"), .heights = self.map("heights"), .network = self.network };
     }
 
-    /// Put every new map node and a state record naming the maps' roots; → its CID.
+    /// Put every new map node and a state record naming the maps' roots; → its CID. Every map is
+    /// named, an empty one as null — except `watchTx`, left out while empty, so a state that never
+    /// watches saves exactly as it did before that map existed (`load` reads it absent as empty).
     pub fn save(self: *State) ![]const u8 {
-        const es = try self.arena.alloc(cbor.Entry, map_names.len);
-        for (map_names, &self.m, es) |n, *mp, *e| {
+        var es: std.ArrayList(cbor.Entry) = .empty;
+        for (map_names, &self.m) |n, *mp| {
             try mp.flush();
-            e.* = .{ .key = n, .value = if (mp.root) |r| .{ .cid = r } else .null };
+            if (mp.root == null and std.mem.eql(u8, n, omitted_when_empty)) continue;
+            try es.append(self.arena, .{ .key = n, .value = if (mp.root) |r| .{ .cid = r } else .null });
         }
         return self.store.putValue(self.arena, .{ .map = &.{
             .{ .key = "kind", .value = .{ .text = "chain-state" } },
             .{ .key = "shape", .value = .{ .uint = SHAPE } },
             .{ .key = "network", .value = .{ .text = @tagName(self.network) } },
-            .{ .key = "maps", .value = .{ .map = es } },
+            .{ .key = "maps", .value = .{ .map = es.items } },
         } });
     }
 
@@ -928,6 +948,42 @@ pub const State = struct {
             .rejected => .rejected,
             .unproven => .pending,
         };
+    }
+
+    // ------------------------------------------------------------ watchers
+
+    /// The `watchTx` key: txid ‖ the watcher id's bytes.
+    fn watchKey(self: *State, txid: [32]u8, watcher: []const u8) ![]u8 {
+        if (watcher.len == 0) return error.BadWatcher;
+        const k = try self.arena.alloc(u8, 32 + watcher.len);
+        @memcpy(k[0..32], &txid);
+        @memcpy(k[32..], watcher);
+        return k;
+    }
+
+    /// `watcher` (`<handle>/<callback>`) watches `txid`: true when the row is new (written), false
+    /// when it was there already (nothing written). An empty id is `error.BadWatcher`.
+    pub fn addWatchTx(self: *State, txid: [32]u8, watcher: []const u8) !bool {
+        const k = try self.watchKey(txid, watcher);
+        if (try self.map("watchTx").has(k)) return false;
+        try self.map("watchTx").add(k);
+        return true;
+    }
+
+    /// Whether `watcher` watches `txid`.
+    pub fn watches(self: *State, txid: [32]u8, watcher: []const u8) !bool {
+        return self.map("watchTx").has(try self.watchKey(txid, watcher));
+    }
+
+    /// The watcher ids of `txid`, in key (bytewise) order; empty when none.
+    pub fn watchersOf(self: *State, txid: [32]u8) ![]const []const u8 {
+        const kvs = try self.map("watchTx").prefixed(&txid);
+        const out = try self.arena.alloc([]const u8, kvs.len);
+        for (kvs, out) |kv, *o| {
+            if (kv.key.len <= 32) return error.BadIndex;
+            o.* = kv.key[32..];
+        }
+        return out;
     }
 
     // ------------------------------------------------------------ ingest

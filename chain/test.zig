@@ -141,7 +141,7 @@ test "ingest: unproven in is registered; an intermediate status changes nothing 
     try std.testing.expectEqualSlices(u8, &child.txid, &(try w.st.spentBy(w.fund.txid, 0)).?);
     const r = (try w.st.broadcastRecord(child.txid)).?;
     try std.testing.expectEqual(@as(u64, 1000), r.getUint("since").?);
-    try std.testing.expect(r.get("watchers") == null); // skein next: no watchers
+    try std.testing.expect(r.get("watchers") == null); // skein next: no watchers on the broadcast record (they are the node's `watchTx` rows)
     // The Atomic BEEF to broadcast: the child over its proven parent.
     const out = try beef.parse(a, (try w.st.beefOf(child.txid)).?);
     try std.testing.expectEqual(@as(usize, 2), out.entries.len);
@@ -1890,4 +1890,121 @@ test "skein next: the txid-only rule is held and not rejected — a rejected tra
     // A txid-only subject that is rejected: refused.
     const subj = try beef.serialize(a, .{ .version = beef.V2, .atomic = ta.txid, .bumps = &.{}, .entries = try a.dupe(beef.Entry, &.{.{ .txid = ta.txid, .format = .txid_only }}) });
     try std.testing.expectError(error.UnknownTxidOnly, no.ingest(subj));
+}
+
+// ---------------------------------------------------------------- watchers (skein next, step 1: the node)
+
+fn txidOf(n: u8) [32]u8 {
+    var t: [32]u8 = @splat(0x5a);
+    t[31] = n;
+    return t;
+}
+
+test "skein next watchers: addWatchTx says whether the row is new; watches asks for one; an empty watcher id is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = lib.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var st = try State.load(a, ms.store(), null, .regtest);
+    const t1 = txidOf(1);
+    const t2 = txidOf(2);
+    try std.testing.expect(try st.addWatchTx(t1, "ov1/overlay/chain"));
+    try std.testing.expect(!(try st.addWatchTx(t1, "ov1/overlay/chain")));
+    try std.testing.expect(try st.watches(t1, "ov1/overlay/chain"));
+    try std.testing.expect(!(try st.watches(t1, "ov2/overlay/chain")));
+    try std.testing.expect(!(try st.watches(t2, "ov1/overlay/chain")));
+    try std.testing.expectError(error.BadWatcher, st.addWatchTx(t1, ""));
+    try std.testing.expectError(error.BadWatcher, st.watches(t1, ""));
+}
+
+test "skein next watchers: watchersOf lists a transaction's watchers in key order, nothing of a neighbouring txid" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = lib.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var st = try State.load(a, ms.store(), null, .regtest);
+    const t1 = txidOf(1);
+    const t2 = txidOf(2);
+    const t0 = txidOf(0);
+    _ = try st.addWatchTx(t1, "ov2/overlay/chain");
+    _ = try st.addWatchTx(t1, "ov1/overlay/chain");
+    _ = try st.addWatchTx(t1, "ov1/x/y");
+    _ = try st.addWatchTx(t2, "ov1/overlay/chain");
+    const w1 = try st.watchersOf(t1);
+    try std.testing.expectEqual(@as(usize, 3), w1.len);
+    try std.testing.expectEqualStrings("ov1/overlay/chain", w1[0]);
+    try std.testing.expectEqualStrings("ov1/x/y", w1[1]);
+    try std.testing.expectEqualStrings("ov2/overlay/chain", w1[2]);
+    const w2 = try st.watchersOf(t2);
+    try std.testing.expectEqual(@as(usize, 1), w2.len);
+    try std.testing.expectEqualStrings("ov1/overlay/chain", w2[0]);
+    try std.testing.expectEqual(@as(usize, 0), (try st.watchersOf(t0)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try st.watchersOf(txidOf(3))).len);
+}
+
+test "skein next watchers: a state that never watches saves as before the map existed (no watchTx in the record); an old record opens with no watchers" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = lib.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    // The record as `save` wrote it before `watchTx`: the ten maps, each named, null when empty.
+    const old_names = [_][]const u8{ "headers", "heights", "txs", "proofs", "proofHeights", "rejected", "unproven", "spent", "broadcasts", "parked" };
+    var es: [old_names.len]lib.cbor.Entry = undefined;
+    for (old_names, &es) |n, *e| e.* = .{ .key = n, .value = .null };
+    const old = try ms.store().putValue(a, .{ .map = &.{
+        .{ .key = "kind", .value = .{ .text = "chain-state" } },
+        .{ .key = "shape", .value = .{ .uint = lib.state.SHAPE } },
+        .{ .key = "network", .value = .{ .text = "regtest" } },
+        .{ .key = "maps", .value = .{ .map = &es } },
+    } });
+    // An empty state saves byte for byte as that record.
+    var fresh = try State.load(a, ms.store(), null, .regtest);
+    try std.testing.expectEqualSlices(u8, old, try fresh.save());
+    // The old record opens with no watchers; saved untouched, the same CID.
+    var st = try State.load(a, ms.store(), old, .regtest);
+    try std.testing.expectEqual(@as(usize, 0), (try st.watchersOf(txidOf(1))).len);
+    try std.testing.expect(!(try st.watches(txidOf(1), "ov1/overlay/chain")));
+    try std.testing.expectEqualSlices(u8, old, try st.save());
+    // A state with content and no watchers: its record names no `watchTx`.
+    var w = try world(a, ms.store(), 1);
+    const plain = try w.st.save();
+    const maps = (try ms.store().getValue(a, plain)).get("maps").?;
+    try std.testing.expect(maps.get("watchTx") == null);
+    try std.testing.expect(maps.getCid("headers") != null);
+    // A row added: the record names the map's root, and the rows open again.
+    var st2 = try State.load(a, ms.store(), plain, .regtest);
+    try std.testing.expect(try st2.addWatchTx(w.fund.txid, "ov1/overlay/chain"));
+    const watched = try st2.save();
+    try std.testing.expect(!std.mem.eql(u8, plain, watched));
+    try std.testing.expect((try ms.store().getValue(a, watched)).get("maps").?.getCid("watchTx") != null);
+    var back = try lib.open(a, ms.store(), watched, .main);
+    try std.testing.expect(try back.watches(w.fund.txid, "ov1/overlay/chain"));
+}
+
+test "skein next watchers: save and open round trip; re-adding a row writes nothing (the same state CID)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = lib.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var w = try world(a, ms.store(), 1);
+    const t1 = txidOf(1);
+    _ = try w.st.addWatchTx(w.fund.txid, "ov1/overlay/chain");
+    _ = try w.st.addWatchTx(t1, "ov1/overlay/chain");
+    _ = try w.st.addWatchTx(t1, "ov2/overlay/chain");
+    const saved = try w.st.save();
+    var st = try State.load(a, ms.store(), saved, .regtest);
+    const ws = try st.watchersOf(t1);
+    try std.testing.expectEqual(@as(usize, 2), ws.len);
+    try std.testing.expectEqualStrings("ov1/overlay/chain", ws[0]);
+    try std.testing.expectEqualStrings("ov2/overlay/chain", ws[1]);
+    try std.testing.expect(try st.watches(w.fund.txid, "ov1/overlay/chain"));
+    try std.testing.expect(!(try st.watches(w.fund.txid, "ov2/overlay/chain")));
+    try std.testing.expect(!(try st.addWatchTx(t1, "ov2/overlay/chain")));
+    try std.testing.expectEqualSlices(u8, saved, try st.save());
+    var o = try lib.open(a, ms.store(), saved, .main);
+    try std.testing.expectEqual(@as(usize, 2), (try o.watchersOf(t1)).len);
 }

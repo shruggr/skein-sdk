@@ -3,7 +3,8 @@
 //! (kernel-zig/src/program.zig), wrapped so a program says `sk.get(a, cid)` and gets the bytes or an
 //! error whose message `lastError()` holds. Below the imports, what a handler builds on them: its
 //! thread's kept records, events (`emitEvent`, `broadcast`), the later work (`launch`, `awaitThread`,
-//! `awaitName`, `on`), and trees.
+//! `awaitName`, `on`), trees, and `chainRoot` (skein next, step 1: the `chain` import, the chain
+//! state an unlogged read stands on).
 //!
 //! skein next (SPEC.md section 5): later work is exactly `launch` (the launcher does not wait),
 //! `await(x)` (x a fact's name or a thread's identity: THIS thread resumes, once) and `on(name, fn)`
@@ -42,7 +43,27 @@ pub const raw = struct {
     pub extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     pub extern "skein" fn off(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
+    /// skein next (step 1): the chain service, unlogged — frame dag-cbor `{op: "state"}`.
+    pub extern "skein" fn chain(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
+
+/// The chain state an unlogged read stands on (skein next, step 1): the CID of the chain app's
+/// `chain/state` record — the instance's own when its image installs the chain app, else the
+/// install's node's current one, as the host answers — or null when there is none yet. The `chain`
+/// import with `{op: "state"}` → `{root: <CID> | null}`. Allowed in a row's check at CHECK, a read
+/// row's handler and a kernel call; refused in a step and a recheck (a step reads only what its
+/// instance holds). Never recorded: a call is never replayed.
+pub fn chainRoot(a: Allocator) !?[]const u8 {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("op", .{ .string = "state" });
+    const q = try cbor.encode(a, m.value());
+    const ans = try cbor.decode(a, try result(a, raw.chain, .{ q.ptr, n32(q.len) }));
+    const root = ans.get("root") orelse return report("chain: bad answer (no root)");
+    return switch (root) {
+        .null => null,
+        else => Value.cidOf(root) orelse return report("chain: bad answer (root is not a CID)"),
+    };
+}
 
 /// A read of the event index (shruggr/skein 0.5.0): `query` {name | prefix, after?, limit?, latest?}
 /// → [{name, place: {n, seq, i, thread}, cid, record}], newest last.
