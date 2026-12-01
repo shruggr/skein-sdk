@@ -954,19 +954,20 @@ pub const State = struct {
     /// refused — their scripts verified), then every transaction it carries
     /// recorded, every proof it carries put, and each one left unproven registered for broadcast
     /// (`registered`). A transaction spending what a proven one already spends is rejected at once.
-    /// skein next (SPEC 6): always verified in full — any BEEF handed in that is not a pointer record
-    /// the chain app's check wrote for the driving entry (`ingestChecked`).
+    /// skein next (SPEC 6; the chain stage, 2026-11-30): always verified in full — the chain app's
+    /// in-VM `ingest`, for a transaction made inside a handler: its own scripts; a parent is taken
+    /// from the BEEF, else from what the instance holds (held and not rejected), not proven again.
     pub fn ingest(self: *State, bytes: []const u8) !Ingested {
         return self.ingestAs(bytes, null);
     }
 
-    /// skein next (SPEC 6 [P]): a BEEF the chain app's check (`chain.beef`, skein-sdk chaindoor)
-    /// already proved before the entry — `envelope` the envelope it wrote, over a pointer record THE
-    /// CALLER ATTESTS is in the driving entry's kernel-written `door.blocks` (the chain app checks
-    /// that; this function cannot). Recorded exactly as `ingest` records the same bytes, without
-    /// `spv.verify`: which transactions a BUMP proves is the record's `proves` (the check's
-    /// verifier's). A BUMP's root is still checked against our header when its path is saved
-    /// (`putProof`).
+    /// skein next (SPEC 6; the chain stage, 2026-11-30): a BEEF the chain app already proved before
+    /// the entry (`chain.beef` or `validate`, skein-sdk chaindoor) — `envelope` the envelope it
+    /// answered, which the kernel carried in the entry's `door.chain` from the chain app's own
+    /// answer. Its one caller is the chain app's `record` step over that slot. Recorded exactly as
+    /// `ingest` records the same bytes, without `spv.verify`: which transactions a BUMP proves is the
+    /// record's `proves` (the check's verifier's). A BUMP's root is still checked against our header
+    /// when its path is saved (`putProof`).
     pub fn ingestChecked(self: *State, envelope: Value) !Ingested {
         const e = record_mod.envelopeOf(envelope) orelse return error.InvalidBeef;
         const rec = self.store.getValue(self.arena, e.beef) catch return error.InvalidBeef;

@@ -3,8 +3,9 @@
 //! verifier against the chain state's headers, the blocks it names to store (each once), the
 //! package it hands back (no BEEF bytes: the envelope, linking the pointer record), a refusal
 //! (nothing to store), and the bytes put back (restore). What changed with the move: the check
-//! reads the request's body (or a top-level field of a dag-cbor body) only, stores nothing itself
-//! (its blocks are the caller's to name), and refuses a package with no BEEF.
+//! takes a request whose whole body is a BEEF, or refuses (skein next, chain stage 2026-11-30: no
+//! field of a body, no event record), and stores nothing itself (its blocks are the caller's to
+//! name). `pointerOf` is its work over one BEEF's bytes (the chain app's `validate` calls it too).
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -159,22 +160,20 @@ test "chain.beef: every BUMP checked against the chain state, each block named o
     const r2 = try check.check(a, s.reader(), st, try request(a, hi));
     try std.testing.expect(std.mem.startsWith(u8, r2.refused.?, "UnknownHeader"));
 
-    // A body that is no BEEF and no dag-cbor map holding one: nothing to validate, refused.
+    // A body that is not a BEEF: refused.
     const p = try check.check(a, s.reader(), st, try request(a, "{\"not\": \"beef\"}"));
-    try std.testing.expectEqualStrings(check.NOTHING_VALIDATED, p.refused.?);
-    // No deeper than a top-level field: a BEEF inside an array of the body is not looked for.
+    try std.testing.expectEqualStrings(check.NOT_A_BEEF_BODY, p.refused.?);
+    // A BEEF anywhere inside a body is not looked for: refused the same.
     var deep = cbor.MapBuilder.init(a);
     try deep.put("args", .{ .array = try a.dupe(Value, &.{.{ .bytes = wire }}) });
     const dp = try check.check(a, s.reader(), st, try request(a, try cbor.encode(a, deep.value())));
-    try std.testing.expectEqualStrings(check.NOTHING_VALIDATED, dp.refused.?);
+    try std.testing.expectEqualStrings(check.NOT_A_BEEF_BODY, dp.refused.?);
 }
 
-test "chain.beef: two envelopes over one BEEF in top-level fields of a dag-cbor body — one pointer record, the body handed back decoded, the bytes back" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var s = Mem{ .a = a };
-    const header = try unhex(a, header170);
+/// The transaction at height 170 as two BEEFs over one V2 BEEF: Atomic BEEF and BRC-233 Subject.
+const Forms = struct { atomic: []const u8, subject: []const u8, txid: [32]u8 };
+
+fn forms(a: std.mem.Allocator) !Forms {
     const tx = try unhex(a, tx170);
     const txid = beef.txidOf(tx);
     var v2: std.ArrayList(u8) = .empty;
@@ -184,35 +183,34 @@ test "chain.beef: two envelopes over one BEEF in top-level fields of a dag-cbor 
     try v2.appendSlice(a, &txid);
     try v2.appendSlice(a, &.{ 1, 1, 0 });
     try v2.appendSlice(a, tx);
-    const st = try chainState(a, &s, 170, header);
-    const atomic = try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &txid, v2.items });
-    const subject = try std.mem.concat(a, u8, &.{ &.{ 0x57, 0x09, 0xbe, 0xef }, &txid, v2.items });
-
-    var body = cbor.MapBuilder.init(a);
-    try body.put("atomic", .{ .bytes = atomic });
-    try body.put("subject", .{ .bytes = subject });
-    try body.put("note", cbor.string("kept"));
-    const got = try check.check(a, s.reader(), st, try request(a, try cbor.encode(a, body.value())));
-    try std.testing.expectEqual(@as(?[]const u8, null), got.refused);
-    try std.testing.expectEqual(@as(usize, 2), got.pointers.len);
-    try std.testing.expectEqualSlices(u8, got.pointers[0], got.pointers[1]);
-    const b = bodyOf(got.package);
-    try std.testing.expect(b == .map);
-    const ea = b.get("atomic").?;
-    const es = b.get("subject").?;
-    try std.testing.expectEqualStrings("atomic", Value.str(ea.get("form")).?);
-    try std.testing.expectEqualStrings("subject", Value.str(es.get("form")).?);
-    try std.testing.expectEqualStrings("kept", Value.str(b.get("note")).?);
-    try std.testing.expectEqualSlices(u8, try beef.txCid(a, txid), Value.cidOf(es.get("subject")).?);
-    // The log holds the package (through dag-cbor) and the blocks: the bytes come back exactly from those alone.
-    try s.hold(got);
-    const logged = try cbor.decode(a, try cbor.encode(a, got.package));
-    const back = bodyOf(try check.restore(a, s.reader(), logged, got.pointers));
-    try std.testing.expectEqualSlices(u8, atomic, Value.bytesOf(back.get("atomic")).?);
-    try std.testing.expectEqualSlices(u8, subject, Value.bytesOf(back.get("subject")).?);
+    return .{
+        .atomic = try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &txid, v2.items }),
+        .subject = try std.mem.concat(a, u8, &.{ &.{ 0x57, 0x09, 0xbe, 0xef }, &txid, v2.items }),
+        .txid = txid,
+    };
 }
 
-test "chain.beef: an event record's top-level fields are read the same way" {
+test "chain.beef: a dag-cbor body holding BEEFs in its top-level fields is refused — the body is not a BEEF; nothing named" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = Mem{ .a = a };
+    const st = try chainState(a, &s, 170, try unhex(a, header170));
+    const f = try forms(a);
+    var body = cbor.MapBuilder.init(a);
+    try body.put("atomic", .{ .bytes = f.atomic });
+    try body.put("subject", .{ .bytes = f.subject });
+    try body.put("note", cbor.string("kept"));
+    const v = try request(a, try cbor.encode(a, body.value()));
+    const got = try check.check(a, s.reader(), st, v);
+    try std.testing.expectEqualStrings(check.NOT_A_BEEF_BODY, got.refused.?);
+    try std.testing.expectEqual(@as(usize, 0), got.blocks.len);
+    try std.testing.expectEqual(@as(usize, 0), got.pointers.len);
+    // Handed back as received.
+    try std.testing.expectEqualSlices(u8, try cbor.encode(a, v), try cbor.encode(a, got.package));
+}
+
+test "chain.beef: an event record is refused, also one carrying a BEEF in a field — nothing named" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -230,9 +228,51 @@ test "chain.beef: an event record's top-level fields are read the same way" {
     try ev.put("kind", cbor.string("deploy"));
     try ev.put("beef", .{ .bytes = try wireOf(a, bump.items, tx) });
     const got = try check.check(a, s.reader(), st, ev.value());
-    try std.testing.expectEqual(@as(?[]const u8, null), got.refused);
-    try std.testing.expectEqualStrings("deploy", Value.str(got.package.get("kind")).?);
-    try std.testing.expect(beef.pointerOf(got.package.get("beef").?) != null);
+    try std.testing.expectEqualStrings(check.NOT_A_REQUEST, got.refused.?);
+    try std.testing.expectEqual(@as(usize, 0), got.blocks.len);
+    try std.testing.expectEqual(@as(usize, 0), got.pointers.len);
+}
+
+test "chain.beef: pointerOf over a BEEF's bytes is the check over a body of those bytes — the same envelope, blocks and pointer record; the bytes back; not a BEEF refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = Mem{ .a = a };
+    const st = try chainState(a, &s, 170, try unhex(a, header170));
+    const f = try forms(a);
+    for ([_][]const u8{ f.atomic, f.subject }, [_][]const u8{ "atomic", "subject" }) |bytes, form| {
+        const p = switch (try check.pointerOf(a, s.reader(), st, bytes)) {
+            .pass => |x| x,
+            .refused => |why| {
+                std.debug.print("refused: {s}\n", .{why});
+                return error.TestUnexpectedResult;
+            },
+        };
+        const c = try check.check(a, s.reader(), st, try request(a, bytes));
+        try std.testing.expectEqual(@as(?[]const u8, null), c.refused);
+        try std.testing.expectEqualSlices(u8, try cbor.encode(a, bodyOf(c.package)), try cbor.encode(a, p.envelope));
+        try std.testing.expectEqual(@as(usize, 1), c.pointers.len);
+        try std.testing.expectEqualSlices(u8, c.pointers[0], p.pointer);
+        try std.testing.expectEqualSlices(u8, p.pointer, beef.pointerOf(p.envelope).?);
+        try std.testing.expectEqual(c.blocks.len, p.blocks.len);
+        for (c.blocks, p.blocks) |x, y| {
+            try std.testing.expectEqualSlices(u8, x.cid, y.cid);
+            try std.testing.expectEqualSlices(u8, x.bytes, y.bytes);
+        }
+        try std.testing.expectEqualStrings(form, Value.str(p.envelope.get("form")).?);
+        try std.testing.expectEqualSlices(u8, try beef.txCid(a, f.txid), Value.cidOf(p.envelope.get("subject")).?);
+        // Nothing stored by pointerOf; stored, the envelope gives the bytes back exactly.
+        try std.testing.expect(!s.has(p.pointer));
+        var view = Mem{ .a = a };
+        var it = s.m.iterator();
+        while (it.next()) |e| try view.putBlock(e.key_ptr.*, e.value_ptr.*);
+        for (p.blocks) |b| try view.putBlock(b.cid, b.bytes);
+        try std.testing.expectEqualSlices(u8, bytes, Value.bytesOf(try check.restore(a, view.reader(), p.envelope, &.{p.pointer})).?);
+    }
+    // Bytes that are not a BEEF; and no chain state: refused, nothing named.
+    try std.testing.expectEqualStrings(check.NOT_A_BEEF, (try check.pointerOf(a, s.reader(), st, "not a beef")).refused);
+    const none = try check.pointerOf(a, s.reader(), null, f.atomic);
+    try std.testing.expect(contains(none.refused, "chain state"));
 }
 
 /// A transaction: one input (`prev`:`vout`, unlocking script `unlock`), outputs of 1000 sat each with

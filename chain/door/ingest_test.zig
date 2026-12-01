@@ -1,7 +1,9 @@
-//! skein next (SPEC 6): the chain app's BEEF check (`chain.beef`) and its recording in the step
-//! (`State.ingestChecked`) together, over one store standing in for the instance's: a valid BEEF is
-//! proved once, at the check, and recorded without proving again — the same chain state as a full
-//! `ingest` of the same bytes; a BEEF missing a source is refused with nothing stored.
+//! skein next (SPEC 6; the chain stage, 2026-11-30): the chain app's BEEF check (`chain.beef`) and
+//! its recording when the entry is processed (`State.ingestChecked`, the chain stage's `record` step
+//! over the envelopes the kernel carried in the entry's `door.chain`) together, over one store
+//! standing in for the instance's: a valid BEEF is proved once, at the check, and recorded from the
+//! slot without proving again — the same chain state as a full `ingest` of the same bytes; a BEEF
+//! missing a source is refused with nothing stored.
 const std = @import("std");
 const cbor = @import("cbor");
 const chain = @import("chain");
@@ -109,7 +111,7 @@ fn world(a: std.mem.Allocator) !World {
     return .{ .ms = ms, .state = state, .beef = b };
 }
 
-test "skein next: a valid BEEF proved once at the check and recorded without proving again — the same chain state as a full ingest of the bytes" {
+test "skein next: a valid BEEF proved once at the check and recorded from the slot without proving again — the same chain state as a full ingest of the bytes" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -120,14 +122,18 @@ test "skein next: a valid BEEF proved once at the check and recorded without pro
     const out = try check.check(a, reader(&w.ms), w.state, try request(a, w.beef));
     try std.testing.expect(out.refused == null);
     try std.testing.expectEqual(calls0 + 1, chain.spv.calls); // the check proved it
-    // COMMIT writes the blocks the check named.
+    // COMMIT writes the blocks the check named, and the entry carries the envelope in its slot
+    // (`door.chain: [<envelope>]`, the kernel's copy of the chain app's answer).
     for (out.blocks) |b| try w.ms.store().putBlock(b.cid, b.bytes);
-    // The step: the envelope (as the chain app reads the stored record) recorded without spv.verify.
-    const env_bytes = try cbor.encode(a, out.package.get("payload").?.get("body").?);
-    const env = try chain.cbor.decode(a, env_bytes);
+    var slot = cbor.MapBuilder.init(a);
+    try slot.put("chain", .{ .array = try a.dupe(cbor.Value, &.{out.package.get("payload").?.get("body").?}) });
+    // The record step: the slot's envelope (as the chain app reads the stored entry) recorded without spv.verify.
+    const door = try chain.cbor.decode(a, try cbor.encode(a, slot.value()));
+    const envs = door.getArray("chain").?;
+    try std.testing.expectEqual(@as(usize, 1), envs.len);
     var st = try State.load(a, w.ms.store(), w.state, .regtest);
     st.now = 5;
-    const got = try st.ingestChecked(env);
+    const got = try st.ingestChecked(envs[0]);
     try std.testing.expectEqual(calls0 + 1, chain.spv.calls); // not proved again
     try std.testing.expectEqual(chain.state.Status.unproven, got.status);
     try std.testing.expectEqual(@as(usize, 1), got.registered.len);
