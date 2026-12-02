@@ -72,9 +72,10 @@ pub const Forest = struct {
     cache: std.StringHashMapUnmanaged(*const Node) = .empty,
     /// New nodes: CID → bytes, owned by gpa.
     pending: std.StringHashMapUnmanaged([]u8) = .empty,
-    /// Counters: nodes and bytes handed to a sink by flush.
-    flushed_nodes: usize = 0,
-    flushed_bytes: usize = 0,
+    /// Counters: nodes and bytes handed to a sink by flush (and build). 64 bits, not usize: an index
+    /// that writes more than 4 GiB over its life in wasm32 must count on, not trap (WP-S2).
+    flushed_nodes: u64 = 0,
+    flushed_bytes: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, blocks: Blocks) Forest {
         return .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa), .blocks = blocks };
@@ -258,6 +259,32 @@ pub const Forest = struct {
             const k = n.entries[j].key;
             if (lo != null and lt(k, lo.?)) return;
             if (hi == null or lt(k, hi.?)) {
+                try out.append(.{ .key = try a.dupe(u8, k), .value = try clone(a, n.entries[j].value) });
+                if (out.items.len >= limit) return;
+            }
+        }
+    }
+
+    /// The entries with lo <= key < hi (null: unbounded), LEAST FIRST, at most `limit` of them,
+    /// copied into `a` (appended to `out`; it stops when `out` holds `limit`): rangeBack's twin. A
+    /// forward step from the window's start: the walk goes left to right and returns at the
+    /// `limit`-th entry or the first key at or above `hi`, so it reads the nodes on the way to the
+    /// entries it gives, never the rest of the window (WP-S2).
+    pub fn rangeFirst(f: *Forest, a: std.mem.Allocator, root: ?[]const u8, lo: ?[]const u8, hi: ?[]const u8, limit: usize, out: *std.array_list.Managed(KV)) !void {
+        if (out.items.len >= limit) return;
+        const c = root orelse return;
+        const n = try f.load(c);
+        const len = n.entries.len;
+        var j: usize = 0;
+        while (j <= len) : (j += 1) {
+            // The gap before entry j: keys in (entries[j-1], entries[j]).
+            const gap_lo_ok = j == len or lo == null or lt(lo.?, n.entries[j].key);
+            const gap_hi_ok = j == 0 or hi == null or lt(n.entries[j - 1].key, hi.?);
+            if (gap_lo_ok and gap_hi_ok) try f.rangeFirst(a, n.gapBefore(j), lo, hi, limit, out);
+            if (out.items.len >= limit or j == len) return;
+            const k = n.entries[j].key;
+            if (hi != null and !lt(k, hi.?)) return;
+            if (lo == null or !lt(k, lo.?)) {
                 try out.append(.{ .key = try a.dupe(u8, k), .value = try clone(a, n.entries[j].value) });
                 if (out.items.len >= limit) return;
             }
@@ -876,4 +903,67 @@ test "mst: floor — the greatest key at or below, by descent" {
         const got = try f.floor(a, root, &q);
         if (out.items.len == 0) try std.testing.expect(got == null) else try std.testing.expectEqualSlices(u8, out.items[out.items.len - 1].key, got.?.key);
     }
+}
+
+test "mst: rangeFirst — least first, stops at the limit (WP-S2)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem{ .map = std.StringHashMap([]u8).init(a) };
+    var f = Forest.init(std.testing.allocator, mem.blocks());
+    defer f.deinit();
+    var empty = std.array_list.Managed(KV).init(a);
+    try f.rangeFirst(a, null, null, null, 10, &empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.items.len);
+    var root: ?[]const u8 = null;
+    const N = 3000;
+    var kb: [8]u8 = undefined;
+    for (0..N) |i| {
+        std.mem.writeInt(u64, &kb, 2 * i + 2, .big);
+        root = try f.put(root, &kb, .{ .int = @intCast(2 * i + 2) });
+    }
+    try f.flush(root, mem.sink());
+    root = try keep(a, root);
+    f.reset(true);
+    // against range(lo, hi) cut to the limit, on random windows and limits
+    var prng = std.Random.DefaultPrng.init(12);
+    var lo: [8]u8 = undefined;
+    var hi: [8]u8 = undefined;
+    for (0..300) |r| {
+        std.mem.writeInt(u64, &lo, prng.random().uintLessThan(u64, 2 * N + 10), .big);
+        std.mem.writeInt(u64, &hi, prng.random().uintLessThan(u64, 2 * N + 10), .big);
+        const limit = prng.random().uintLessThan(usize, 50) + 1;
+        const lo_o: ?[]const u8 = if (r % 5 == 0) null else &lo;
+        const hi_o: ?[]const u8 = if (r % 7 == 0) null else &hi;
+        var all = std.array_list.Managed(KV).init(a);
+        try f.range(a, root, lo_o, hi_o, &all);
+        var first = std.array_list.Managed(KV).init(a);
+        try f.rangeFirst(a, root, lo_o, hi_o, limit, &first);
+        try std.testing.expectEqual(@min(limit, all.items.len), first.items.len);
+        for (first.items, 0..) |kv, i| {
+            try std.testing.expectEqualSlices(u8, all.items[i].key, kv.key);
+            try std.testing.expectEqual(all.items[i].value.int, kv.value.int);
+        }
+    }
+    // the reads it makes: a page of 10 from the start loads a few nodes, not the tree
+    f.reset(false);
+    var page = std.array_list.Managed(KV).init(a);
+    try f.rangeFirst(a, root, null, null, 10, &page);
+    try std.testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, page.items[0].key[0..8], .big));
+    try std.testing.expect(f.cache.count() < 20);
+}
+
+test "mst: the flush counters are 64 bits and count past 4 GiB (WP-S2; under test-wasm, wasm32's usize is 32 bits)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem{ .map = std.StringHashMap([]u8).init(a) };
+    var f = Forest.init(std.testing.allocator, mem.blocks());
+    defer f.deinit();
+    try std.testing.expect(@TypeOf(f.flushed_bytes) == u64 and @TypeOf(f.flushed_nodes) == u64);
+    f.flushed_bytes = std.math.maxInt(u32) - 1;
+    const root = try f.put(null, "k", .{ .int = 1 });
+    try f.flush(root, mem.sink());
+    try std.testing.expect(f.flushed_bytes > std.math.maxInt(u32));
+    try std.testing.expectEqual(@as(u64, 1), f.flushed_nodes);
 }

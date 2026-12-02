@@ -40,7 +40,7 @@
 // The WIT package itself is wit/ (`dep.path("wit/…")` for a component build).
 //
 //   zig build test          every module's tests and the wallet's vector corpus, natively
-//   zig build test-wasm     the wallet's tests built for wasm32-wasi, run under Node's WASI
+//   zig build test-wasm     the wallet's and the MST's tests built for wasm32-wasi, run under Node's WASI
 //
 // bsvz is a lazy URL dependency (build.zig.zon): fetched only when the chain
 // or wallet module is asked for (0.21.2: a dependent's `module("chain")` works on
@@ -121,7 +121,13 @@ pub fn build(b: *std.Build) void {
     const run_wasm = b.addSystemCommand(&.{ "node", "--no-warnings" });
     run_wasm.addFileArg(b.path("wallet/scripts/run-wasi.mjs"));
     run_wasm.addArtifactArg(wasm_tests);
-    b.step("test-wasm", "the wallet's tests built for wasm32-wasi, under Node's WASI").dependOn(&run_wasm.step);
+    const test_wasm = b.step("test-wasm", "the wallet's and the MST's tests built for wasm32-wasi, under Node's WASI");
+    test_wasm.dependOn(&run_wasm.step);
+    // WP-S2: the MST's own tests in wasm32 too (its counters overflowed only there: usize is 32 bits).
+    const run_mst = b.addSystemCommand(&.{ "node", "--no-warnings" });
+    run_mst.addFileArg(b.path("wallet/scripts/run-wasi.mjs"));
+    run_mst.addArtifactArg(b.addTest(.{ .root_module = wmst }));
+    test_wasm.dependOn(&run_mst.step);
 }
 
 /// The `chain` (and `wallet`) module names, held by placeholders in a configure pass that has only
