@@ -66,7 +66,7 @@ pub fn chainRoot(a: Allocator) !?[]const u8 {
 }
 
 /// A read of the event index (shruggr/skein 0.5.0): `query` {name | prefix, after?, limit?, latest?}
-/// → [{name, place: {n, seq, i, thread}, cid, record}], newest last.
+/// → [{name, place: {s, i, thread}, cid, record}], newest last (`after` is such a place).
 pub fn events(a: Allocator, query: Value) !Value {
     const q = try cbor.encode(a, query);
     return cbor.decode(a, try result(a, raw.events, .{ q.ptr, n32(q.len) }));
