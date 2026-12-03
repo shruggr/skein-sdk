@@ -12,7 +12,7 @@
 //   message    the mail record: its shape; a claim's or a provider's signature lib/message.zig
 //   inscription script ops as go-sdk's ReadOp reads them, and the 1Sat `ord`   lib/inscription.zig
 //              envelope (std only; moved from skein-1color brc161/brc162)
-//   files      files from a git tree for an http handler: paths, index,      lib/files.zig
+//   files      files from a git tree for a read row's handler: paths, index, lib/files.zig
 //              301, ETag/304, content types, 404/405 (imports cbor, sk;
 //              shruggr/skein#125, moved out of skein-static)
 //   check      answering as a check (skein next: a row's checks and recheck): lib/check.zig

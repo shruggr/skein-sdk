@@ -1,24 +1,30 @@
-//! Files from a git tree, for a route handler (moved out of shruggr/skein-static
-//! by shruggr/skein#125: serving files is a function any http handler calls,
-//! not an app). The front door calls the handler with the request and the
-//! dispatch row that matched (`match`); the handler picks the tree — its own
-//! app's (`app.manifestOf(a, "<app>").get("tree")`), a head's, any CID — and
-//! answers `serve(a, req, tree, rowOptions(req))`:
+//! Files from a git tree, for a read row's handler (moved out of shruggr/skein-static
+//! by shruggr/skein#125: serving files is a function any handler calls, not
+//! an app). skein next: the kernel calls a read row's handler with the
+//! request's fields — `path` the route (the kernel cuts a `/@<handle>` off),
+//! `method`, `query`, `headers` — and the row that matched, as stored (`row`;
+//! the fields the row rule does not know, `root` and `index`, are the
+//! handler's own settings, carried in it: kernel-zig dispatch.zig). The
+//! handler picks the tree — its own app's (`app.manifestOf(a,
+//! "<app>").get("tree")`), a head's, any CID — and answers `serve(a, req,
+//! tree, rowOptions(req))`:
 //!
-//!   an http row  {transport: "http", address: "/", prefix: true, sender: "*" | "session",
-//!                 program: <the handler>, fn: <its fn>, root?: "www", index?: "index.html"}
-//!                (or an exact row, no `prefix`)
+//!   a read row  {kind: "read", path: "/", prefix: true, role: "anyone",
+//!                handler: "<app>.<fn>", root?: "www", index?: "index.html"}
+//!               (or an exact row, no `prefix`)
 //!
-//! The path is the request's route (the host strips `/@<handle>`) past the
-//! row's prefix (an exact row serves its root's index), percent-decoded,
+//! The path served is the route past the row's prefix (`row.path` when
+//! `row.prefix` is true; an exact row serves its root), percent-decoded,
 //! split on `/`; empty and `.` segments are dropped. `root` (default: the
 //! tree's top) and the path are both in the tree; a `..` segment, a NUL, or
 //! a bad escape is a 404 (nothing is served from outside the root). A path
 //! ending in `/` names a directory: its `index` (default `index.html`); so
 //! does an exact row whose root is a directory. A directory named without
-//! the `/` (the bare prefix too) is a 301 to the same path with it (the
-//! client's path, so relative links resolve). A root that is a file serves
-//! that file at the row itself (`{address: "/favicon.ico", root:
+//! the `/` (the bare prefix too) is a 301 to the same path with it, as a
+//! RELATIVE reference (its last segment and `/`, the query kept): the
+//! handler sees only the route, so a relative Location is right under a
+//! host name and under a `/@<handle>` mount alike. A root that is a file
+//! serves that file at the row itself (`{path: "/favicon.ico", root:
 //! "www/favicon.ico"}`). Only regular files are served (not links or
 //! submodules).
 //!
@@ -26,7 +32,9 @@
 //!              304 when `If-None-Match` names the ETag (or `*`)
 //!              404 no such file; 405 any other method (`Allow: GET, HEAD`)
 //! The ETag is the blob's CID (git-raw, sha1) in quotes: the same bytes
-//! answer the same ETag in any instance and any tree.
+//! answer the same ETag in any instance and any tree. (skein next keeps only
+//! the headers a request signs, so `If-None-Match` does not reach a handler
+//! there today: the 304 is answered only where a host hands that header in.)
 const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
@@ -70,14 +78,14 @@ fn notFound(head: bool) Answer {
     return .{ .status = 404, .body = if (head) "" else "not found\n" };
 }
 
-/// The row's own settings, as the front door hands them to the handler in the
-/// request's `match`: `root` (default: the tree's top) and `index` (default
+/// The row's own settings, as the kernel hands them to a read row's handler in
+/// the request's `row`: `root` (default: the tree's top) and `index` (default
 /// `index.html`).
 pub fn rowOptions(req: Value) Options {
-    const match: Value = req.get("match") orelse .null;
+    const row: Value = req.get("row") orelse .null;
     return .{
-        .root = Value.str(match.get("root")) orelse "",
-        .index = Value.str(match.get("index")) orelse DEFAULT_INDEX,
+        .root = Value.str(row.get("root")) orelse "",
+        .index = Value.str(row.get("index")) orelse DEFAULT_INDEX,
     };
 }
 
@@ -89,10 +97,10 @@ pub const Options = struct {
     index: []const u8 = DEFAULT_INDEX,
 };
 
-/// The answer to `req` (the route handler's request: `method`, `route`,
-/// `path`, `query`, `headers`, `match`) from the git tree `tree` (its CID;
-/// null: there is none, every file is a 404), under `opt.root`. The prefix a
-/// path is taken past is the matched row's (`match`: `prefix`, `address`).
+/// The answer to `req` (a read row handler's request: `method`, `path` (the
+/// route), `query`, `headers`, `row`) from the git tree `tree` (its CID; null:
+/// there is none, every file is a 404), under `opt.root`. The prefix a path is
+/// taken past is the matched row's (`row`: `prefix`, `path`).
 pub fn serve(a: Allocator, req: Value, tree_cid: ?[]const u8, opt: Options) !Value {
     const method = Value.str(req.get("method")) orelse "GET";
     const head = eql(u8, method, "HEAD");
@@ -100,9 +108,9 @@ pub fn serve(a: Allocator, req: Value, tree_cid: ?[]const u8, opt: Options) !Val
         const r = Answer{ .status = 405, .body = "method not allowed (GET, HEAD)\n", .allow = true };
         return r.value(a);
     }
-    const match: Value = req.get("match") orelse .null;
-    const route = Value.str(req.get("route")) orelse Value.str(req.get("path")) orelse "/";
-    const rest = restOf(route, prefixOf(match)) orelse return notFound(head).value(a);
+    const row: Value = req.get("row") orelse .null;
+    const route = Value.str(req.get("path")) orelse "/";
+    const rest = restOf(route, prefixOf(row)) orelse return notFound(head).value(a);
     const p = (try resolvePath(a, opt.root, rest)) orelse return notFound(head).value(a);
     const tree = tree_cid orelse return notFound(head).value(a);
 
@@ -110,12 +118,11 @@ pub fn serve(a: Allocator, req: Value, tree_cid: ?[]const u8, opt: Options) !Val
     var name = if (p.segs.len > 0) p.segs[p.segs.len - 1] else "";
     if (isDir(e.mode)) {
         // Not for an exact route (its path is the only one it answers).
-        const bare_prefix = rest.len == 0 and prefixOf(match) != null and !std.mem.endsWith(u8, route, "/");
+        const bare_prefix = rest.len == 0 and prefixOf(row) != null and !std.mem.endsWith(u8, route, "/");
         if (!p.dir or bare_prefix) {
             // The directory without its `/`: relative links would resolve against the parent.
-            const path = Value.str(req.get("path")) orelse route;
             const query = Value.str(req.get("query")) orelse "";
-            const r = Answer{ .status = 301, .location = try std.mem.concat(a, u8, &.{ path, "/", query }) };
+            const r = Answer{ .status = 301, .location = try slashLocation(a, route, query) };
             return r.value(a);
         }
         const ix = (try resolvePath(a, "", opt.index)) orelse return notFound(head).value(a);
@@ -159,11 +166,21 @@ pub fn matches(etag: []const u8, header: ?[]const u8) bool {
 
 // ---------------------------------------------------------------- paths
 
-/// A prefix row's path (#77: `prefix: true`, the path its `address`, as served), or null: an exact row.
-pub fn prefixOf(match: Value) ?[]const u8 {
-    const p = match.get("prefix") orelse return null;
-    if (p == .bool and p.bool) return Value.str(match.get("address"));
+/// A prefix row's path (skein next: `prefix: true`, its `path`), or null: an exact row.
+pub fn prefixOf(row: Value) ?[]const u8 {
+    const p = row.get("prefix") orelse return null;
+    if (p == .bool and p.bool) return Value.str(row.get("path"));
     return null;
+}
+
+/// The 301's Location for a directory named without its `/`: a relative reference, the route's last
+/// segment and `/`, then the query as given (`""` or `"?…"`). Resolved against the request's own URL
+/// it names the same path with the `/`, whatever the route was mounted under (a host name, a
+/// `/@<handle>`). A segment holding `:` is written `./<segment>/`, so it is not read as a scheme.
+pub fn slashLocation(a: Allocator, route: []const u8, query: []const u8) ![]u8 {
+    const seg = route[if (std.mem.lastIndexOfScalar(u8, route, '/')) |i| i + 1 else 0..];
+    const dot: []const u8 = if (std.mem.indexOfScalar(u8, seg, ':') != null) "./" else "";
+    return std.mem.concat(a, u8, &.{ dot, seg, "/", query });
 }
 
 /// The part of `route` past the route's prefix; null when the prefix ends
@@ -336,7 +353,7 @@ test "path normalisation" {
     try expectSegs(&.{ "www", "docs" }, true, try resolvePath(a, "www", "/docs/"));
     try expectSegs(&.{ "www", "docs" }, false, try resolvePath(a, "www", "/docs"));
     try expectSegs(&.{"a.css"}, false, try resolvePath(a, "", "/a.css"));
-    try expectSegs(&.{ "my file.html" }, false, try resolvePath(a, "", "/my%20file.html"));
+    try expectSegs(&.{"my file.html"}, false, try resolvePath(a, "", "/my%20file.html"));
     try expectSegs(&.{"%.txt"}, false, try resolvePath(a, "", "/%25.txt"));
 }
 
@@ -356,17 +373,62 @@ test "escaping the root is refused" {
     try testing.expect(try resolvePath(a, "../www", "/a") == null);
 }
 
-test "a row's prefix: its address when prefix is true" {
+test "a row's prefix: its path when prefix is true" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m = cbor.MapBuilder.init(a);
-    try m.put("address", cbor.string("/static/site"));
+    try m.put("kind", cbor.string("read"));
+    try m.put("path", cbor.string("/static/site"));
     try m.put("prefix", .{ .bool = true });
     try testing.expectEqualStrings("/static/site", prefixOf(m.value()).?);
     var e = cbor.MapBuilder.init(a);
-    try e.put("address", cbor.string("/static/"));
-    try testing.expect(prefixOf(e.value()) == null);
+    try e.put("path", cbor.string("/static/"));
+    try testing.expect(prefixOf(e.value()) == null); // no `prefix`: an exact row
+    var f = cbor.MapBuilder.init(a);
+    try f.put("path", cbor.string("/static/"));
+    try f.put("prefix", .{ .bool = false });
+    try testing.expect(prefixOf(f.value()) == null);
+    // The old shape's `address` is not read.
+    var o = cbor.MapBuilder.init(a);
+    try o.put("address", cbor.string("/static/"));
+    try o.put("prefix", .{ .bool = true });
+    try testing.expect(prefixOf(o.value()) == null);
+    try testing.expect(prefixOf(.null) == null);
+}
+
+test "the root row: every route past `/`" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = cbor.MapBuilder.init(a);
+    try m.put("path", cbor.string("/"));
+    try m.put("prefix", .{ .bool = true });
+    const p = prefixOf(m.value()).?;
+    try testing.expectEqualStrings("/", p);
+    try testing.expectEqualStrings("app.js", restOf("/app.js", p).?);
+    try testing.expectEqualStrings("account/status", restOf("/account/status", p).?);
+    try testing.expectEqualStrings("", restOf("/", p).?);
+    try expectSegs(&.{ "www", "account", "status" }, false, try resolvePath(a, "www", restOf("/account/status", p).?));
+    try expectSegs(&.{"www"}, true, try resolvePath(a, "www", restOf("/", p).?));
+}
+
+test "the 301's Location: relative, right under a host name and under /@<handle>" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("accounts/", try slashLocation(a, "/accounts", ""));
+    try testing.expectEqualStrings("account/?x=1", try slashLocation(a, "/account", "?x=1"));
+    try testing.expectEqualStrings("docs/", try slashLocation(a, "/site/docs", ""));
+    try testing.expectEqualStrings("my%20dir/", try slashLocation(a, "/my%20dir", ""));
+    try testing.expectEqualStrings("./a:b/", try slashLocation(a, "/a:b", ""));
+    // Resolved against the request's own URL (RFC 3986 5.2: the base's path up to its last `/`, then
+    // the reference), the same Location names the directory with its `/` under both mounts.
+    const host = "/accounts";
+    const mount = "/@accounts/accounts";
+    const loc = try slashLocation(a, "/accounts", "");
+    try testing.expectEqualStrings("/accounts/", try std.mem.concat(a, u8, &.{ host[0 .. std.mem.lastIndexOfScalar(u8, host, '/').? + 1], loc }));
+    try testing.expectEqualStrings("/@accounts/accounts/", try std.mem.concat(a, u8, &.{ mount[0 .. std.mem.lastIndexOfScalar(u8, mount, '/').? + 1], loc }));
 }
 
 test "the part past the prefix" {
@@ -400,13 +462,29 @@ test "a row's settings: root and index, with defaults" {
     defer arena.deinit();
     const a = arena.allocator();
     var m = cbor.MapBuilder.init(a);
+    try m.put("kind", cbor.string("read"));
+    try m.put("path", cbor.string("/"));
+    try m.put("prefix", .{ .bool = true });
     try m.put("root", cbor.string("www"));
     try m.put("index", cbor.string("home.html"));
     var r = cbor.MapBuilder.init(a);
-    try r.put("match", m.value());
+    try r.put("path", cbor.string("/a.css"));
+    try r.put("row", m.value());
     const o = rowOptions(r.value());
     try testing.expectEqualStrings("www", o.root);
     try testing.expectEqualStrings("home.html", o.index);
+    // A row naming neither: the defaults.
+    var bare = cbor.MapBuilder.init(a);
+    try bare.put("path", cbor.string("/"));
+    var r2 = cbor.MapBuilder.init(a);
+    try r2.put("row", bare.value());
+    const b = rowOptions(r2.value());
+    try testing.expectEqualStrings("", b.root);
+    try testing.expectEqualStrings(DEFAULT_INDEX, b.index);
+    // The old shape's `match` is not read.
+    var old = cbor.MapBuilder.init(a);
+    try old.put("match", m.value());
+    try testing.expectEqualStrings("", rowOptions(old.value()).root);
     const d = rowOptions(.null);
     try testing.expectEqualStrings("", d.root);
     try testing.expectEqualStrings(DEFAULT_INDEX, d.index);
