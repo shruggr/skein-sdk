@@ -44,6 +44,14 @@ pub fn decodeEdges(arena: std.mem.Allocator, bytes: []const u8) ![]const Edge {
 /// 2026-09-30: nothing asks the reverse questions), nor for a block that is
 /// not bitcoin or does not parse.
 pub const Link = struct { to: [37]u8, rel: []const u8, locator: cbor.Value };
+
+/// A fact query (the kernel's `events`, program.zig EVENTS_WANT): one name exactly, or every name
+/// it prefixes; `latest`: the last row per name.
+pub const FactQuery = struct { name: []const u8, prefix: bool = false, latest: bool = false };
+
+/// One row of a fact query: the fact's name and its record (the kernel's record: `{kind: "event",
+/// event, app, …fields}`; MemStore's: `{event, …fields}`).
+pub const Fact = struct { name: []const u8, record: cbor.Value };
 pub fn bitcoinEdges(arena: std.mem.Allocator, cid: []const u8, bytes: []const u8) ![]Link {
     var out: std.ArrayList(Link) = .empty;
     if (bitcoinHash(cid) == null or cid[1] == @intFromEnum(Codec.block) or bytes.len == 64) return out.items;
@@ -67,6 +75,27 @@ pub const Store = struct {
     /// The kernel's edges into `to` (#42, its `edges` import): who points at
     /// it, with `rel` only if given, in key order (from, seq, ord).
     edgesFn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, to: []const u8, rel: ?[]const u8) anyerror![]const Edge = null,
+    /// The kernel's facts (its `events` import, plan-facts-index step 4): the rows a query names, in
+    /// place order — in a step the step's own facts too, in a call what is committed.
+    eventsFn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, q: FactQuery) anyerror![]const Fact = null,
+    /// A fact (the kernel's `emit`): `{event: <name>, …fields}`, under the app's own name.
+    emitFn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, fact: cbor.Value) anyerror!void = null,
+
+    /// The rows of a fact query (null `eventsFn`: error.NoFacts).
+    pub fn facts(self: Store, arena: std.mem.Allocator, q: FactQuery) ![]const Fact {
+        const f = self.eventsFn orelse return error.NoFacts;
+        return f(self.ptr, arena, q);
+    }
+    /// The latest record under `name` exactly, or null.
+    pub fn latest(self: Store, arena: std.mem.Allocator, name: []const u8) !?cbor.Value {
+        const rows = try self.facts(arena, .{ .name = name, .latest = true });
+        return if (rows.len == 0) null else rows[rows.len - 1].record;
+    }
+    /// Emit a fact `{event: <name>, …fields}` (null `emitFn`: error.NoFacts).
+    pub fn emit(self: Store, arena: std.mem.Allocator, fact: cbor.Value) !void {
+        const f = self.emitFn orelse return error.NoFacts;
+        return f(self.ptr, arena, fact);
+    }
 
     pub fn keep(self: Store, cid: []const u8) !void {
         if (self.keepFn) |f| try f(self.ptr, cid);
@@ -157,7 +186,11 @@ pub const MemStore = struct {
     /// index.zig, as a native test sees it: from the block, seq 0).
     kept: std.StringHashMapUnmanaged(void) = .empty,
     edge_rows: std.ArrayListUnmanaged(MemEdge) = .empty,
+    /// The facts emitted, in order (the kernel's event index as a native test sees it: one ordering,
+    /// committed and pending alike): each name and its record's dag-cbor.
+    fact_rows: std.ArrayListUnmanaged(MemFact) = .empty,
 
+    const MemFact = struct { name: []u8, record: []u8 };
     const MemEdge = struct { to: [37]u8, from: [37]u8, ord: u32, rel: []const u8, locator: cbor.Value };
 
     pub fn init(gpa: std.mem.Allocator) MemStore {
@@ -174,9 +207,52 @@ pub const MemStore = struct {
         while (kt.next()) |k| self.gpa.free(k.*);
         self.kept.deinit(self.gpa);
         self.edge_rows.deinit(self.gpa);
+        for (self.fact_rows.items) |f| {
+            self.gpa.free(f.name);
+            self.gpa.free(f.record);
+        }
+        self.fact_rows.deinit(self.gpa);
     }
     pub fn store(self: *MemStore) Store {
-        return .{ .ptr = self, .getFn = getImpl, .putFn = putImpl, .putBlockFn = putBlockImpl, .keepFn = keepImpl, .edgesFn = edgesImpl };
+        return .{ .ptr = self, .getFn = getImpl, .putFn = putImpl, .putBlockFn = putBlockImpl, .keepFn = keepImpl, .edgesFn = edgesImpl, .eventsFn = eventsImpl, .emitFn = emitImpl };
+    }
+    /// How many facts were emitted (tests: "nothing new").
+    pub fn factCount(self: *const MemStore) usize {
+        return self.fact_rows.items.len;
+    }
+    fn emitImpl(ptr: *anyopaque, arena: std.mem.Allocator, fact: cbor.Value) anyerror!void {
+        _ = arena;
+        const self: *MemStore = @ptrCast(@alignCast(ptr));
+        const name = fact.getText("event") orelse return error.BadFact;
+        var tmp = std.heap.ArenaAllocator.init(self.gpa);
+        defer tmp.deinit();
+        const bytes = try cbor.encode(tmp.allocator(), fact);
+        const n = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(n);
+        try self.fact_rows.append(self.gpa, .{ .name = n, .record = try self.gpa.dupe(u8, bytes) });
+    }
+    fn eventsImpl(ptr: *anyopaque, arena: std.mem.Allocator, q: FactQuery) anyerror![]const Fact {
+        const self: *MemStore = @ptrCast(@alignCast(ptr));
+        var out: std.ArrayList(Fact) = .empty;
+        var k = self.fact_rows.items.len;
+        // Newest first when only the last per name is wanted; reversed back to place order below.
+        var seen = std.StringHashMap(void).init(arena);
+        if (q.latest) {
+            while (k > 0) {
+                k -= 1;
+                const f = self.fact_rows.items[k];
+                if (!(if (q.prefix) std.mem.startsWith(u8, f.name, q.name) else std.mem.eql(u8, f.name, q.name))) continue;
+                if ((try seen.getOrPut(f.name)).found_existing) continue;
+                try out.append(arena, .{ .name = try arena.dupe(u8, f.name), .record = try cbor.decode(arena, try arena.dupe(u8, f.record)) });
+            }
+            std.mem.reverse(Fact, out.items);
+            return out.items;
+        }
+        for (self.fact_rows.items) |f| {
+            if (!(if (q.prefix) std.mem.startsWith(u8, f.name, q.name) else std.mem.eql(u8, f.name, q.name))) continue;
+            try out.append(arena, .{ .name = try arena.dupe(u8, f.name), .record = try cbor.decode(arena, try arena.dupe(u8, f.record)) });
+        }
+        return out.items;
     }
     fn keepImpl(ptr: *anyopaque, cid: []const u8) anyerror!void {
         const self: *MemStore = @ptrCast(@alignCast(ptr));

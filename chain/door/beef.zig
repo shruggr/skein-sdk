@@ -43,7 +43,7 @@
 //                                            txid-only entry (format 2)
 //    bumps: [{height: int,                   the block height the BUMP names
 //             path: <raw CID>,               the BUMP (BRC-74) exactly as received
-//             block: <bitcoin-block CID>,    the header in chain/state whose root it gives
+//             block: <bitcoin-block CID>,    the header fact (`chain/header/<h>`) whose root it gives
 //             proves: [<tx index>, …]}]}     the transactions it proves (marked with it, or flagged
 //                                            as a client txid in its level 0): skein-sdk's
 //                                            verifier's proven (door.zig)
@@ -359,7 +359,7 @@ pub fn blockCid(a: std.mem.Allocator, hash: [32]u8) ![]u8 {
     return cidm.create(a, cidm.BITCOIN_BLOCK, cidm.DBL_SHA2_256, &hash);
 }
 
-/// Per BUMP, what the door found: the header whose merkle root it gives (null: none in chain/state),
+/// Per BUMP, what the door found: the header whose merkle root it gives (null: no header fact),
 /// and the transactions it proves — those skein-sdk's verifier found proven by it (door.zig); null:
 /// the ones it holds as the wire marks them (`proves`, structure only: the encoder's tests).
 pub const Checked = struct { block: ?[]const u8, proves: ?[]const usize = null };

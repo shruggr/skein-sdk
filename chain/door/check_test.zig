@@ -11,6 +11,7 @@ const cbor = @import("cbor");
 const cidm = @import("cid");
 const mst = @import("mst");
 const check = @import("check.zig");
+const chain = @import("chain");
 const beef = check.beef;
 const Value = cbor.Value;
 
@@ -24,13 +25,23 @@ fn unhex(a: std.mem.Allocator, s: []const u8) ![]u8 {
 const Mem = struct {
     a: std.mem.Allocator,
     m: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// The chain app's facts: each name's latest record (dag-cbor).
+    facts: std.StringHashMapUnmanaged([]const u8) = .empty,
+    fn latest(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
+        const s: *Mem = @ptrCast(@alignCast(ctx));
+        const b = s.facts.get(name) orelse return null;
+        return try a.dupe(u8, b);
+    }
+    fn fact(s: *Mem, name: []const u8, v: Value) !void {
+        try s.facts.put(s.a, try s.a.dupe(u8, name), try cbor.encode(s.a, v));
+    }
     fn get(ctx: *anyopaque, a: std.mem.Allocator, c: []const u8) anyerror!?[]u8 {
         const s: *Mem = @ptrCast(@alignCast(ctx));
         const b = s.m.get(c) orelse return null;
         return try a.dupe(u8, b);
     }
     fn reader(s: *Mem) check.Reader {
-        return .{ .ctx = s, .get = get };
+        return .{ .ctx = s, .get = get, .latest = latest };
     }
     fn putBlock(s: *Mem, c: []const u8, b: []const u8) !void {
         if (s.m.contains(c)) return;
@@ -75,8 +86,8 @@ fn bodyOf(v: Value) Value {
     return v.get("payload").?.get("body").?;
 }
 
-/// A chain state holding one header at `height` (the chain app's record shape): its CID.
-fn chainState(a: std.mem.Allocator, s: *Mem, height: u32, header: []const u8) ![]u8 {
+/// The chain app's facts with one header at `height`: its header and tip facts.
+fn chainState(a: std.mem.Allocator, s: *Mem, height: u32, header: []const u8) !void {
     return chainStateHolding(a, s, height, header, &.{}, &.{});
 }
 
@@ -115,12 +126,12 @@ test "chain.beef: every BUMP checked against the chain state, each block named o
     const v = try request(a, wire);
 
     // No chain state: refused, saying so.
-    const none = try check.check(a, s.reader(), null, v);
+    const none = try check.check(a, s.reader(), v);
     try std.testing.expect(none.refused != null);
     try std.testing.expect(contains(none.refused.?, "chain state"));
 
-    const st = try chainState(a, &s, 170, header);
-    const got = try check.check(a, s.reader(), st, v);
+    try chainState(a, &s, 170, header);
+    const got = try check.check(a, s.reader(), v);
     try std.testing.expectEqual(@as(?[]const u8, null), got.refused);
     try std.testing.expectEqual(@as(usize, 1), got.pointers.len);
     // The package holds the envelope where the bytes were, linking the pointer record, not the bytes.
@@ -149,7 +160,7 @@ test "chain.beef: every BUMP checked against the chain state, each block named o
     // A BUMP whose sibling is changed: its root is not the header's — RootMismatch, nothing named.
     const bad_wire = try a.dupe(u8, wire);
     bad_wire[5 + 5] ^= 0xff;
-    const r = try check.check(a, s.reader(), st, try request(a, bad_wire));
+    const r = try check.check(a, s.reader(), try request(a, bad_wire));
     try std.testing.expect(std.mem.startsWith(u8, r.refused.?, "RootMismatch"));
     try std.testing.expectEqual(@as(usize, 0), r.blocks.len);
     try std.testing.expectEqualSlices(u8, bad_wire, Value.bytesOf(bodyOf(r.package)).?);
@@ -157,16 +168,16 @@ test "chain.beef: every BUMP checked against the chain state, each block named o
     // A BUMP at a height the chain state has no header for: refused.
     var hi = try a.dupe(u8, wire);
     hi[5] = 0xab;
-    const r2 = try check.check(a, s.reader(), st, try request(a, hi));
+    const r2 = try check.check(a, s.reader(), try request(a, hi));
     try std.testing.expect(std.mem.startsWith(u8, r2.refused.?, "UnknownHeader"));
 
     // A body that is not a BEEF: refused.
-    const p = try check.check(a, s.reader(), st, try request(a, "{\"not\": \"beef\"}"));
+    const p = try check.check(a, s.reader(), try request(a, "{\"not\": \"beef\"}"));
     try std.testing.expectEqualStrings(check.NOT_A_BEEF_BODY, p.refused.?);
     // A BEEF anywhere inside a body is not looked for: refused the same.
     var deep = cbor.MapBuilder.init(a);
     try deep.put("args", .{ .array = try a.dupe(Value, &.{.{ .bytes = wire }}) });
-    const dp = try check.check(a, s.reader(), st, try request(a, try cbor.encode(a, deep.value())));
+    const dp = try check.check(a, s.reader(), try request(a, try cbor.encode(a, deep.value())));
     try std.testing.expectEqualStrings(check.NOT_A_BEEF_BODY, dp.refused.?);
 }
 
@@ -195,14 +206,14 @@ test "chain.beef: a dag-cbor body holding BEEFs in its top-level fields is refus
     defer arena.deinit();
     const a = arena.allocator();
     var s = Mem{ .a = a };
-    const st = try chainState(a, &s, 170, try unhex(a, header170));
+    try chainState(a, &s, 170, try unhex(a, header170));
     const f = try forms(a);
     var body = cbor.MapBuilder.init(a);
     try body.put("atomic", .{ .bytes = f.atomic });
     try body.put("subject", .{ .bytes = f.subject });
     try body.put("note", cbor.string("kept"));
     const v = try request(a, try cbor.encode(a, body.value()));
-    const got = try check.check(a, s.reader(), st, v);
+    const got = try check.check(a, s.reader(), v);
     try std.testing.expectEqualStrings(check.NOT_A_BEEF_BODY, got.refused.?);
     try std.testing.expectEqual(@as(usize, 0), got.blocks.len);
     try std.testing.expectEqual(@as(usize, 0), got.pointers.len);
@@ -223,11 +234,11 @@ test "chain.beef: an event record is refused, also one carrying a BEEF in a fiel
     try bump.appendSlice(a, try unhex(a, coinbase170));
     try bump.appendSlice(a, &.{ 1, 2 });
     try bump.appendSlice(a, &txid);
-    const st = try chainState(a, &s, 170, header);
+    try chainState(a, &s, 170, header);
     var ev = cbor.MapBuilder.init(a);
     try ev.put("kind", cbor.string("deploy"));
     try ev.put("beef", .{ .bytes = try wireOf(a, bump.items, tx) });
-    const got = try check.check(a, s.reader(), st, ev.value());
+    const got = try check.check(a, s.reader(), ev.value());
     try std.testing.expectEqualStrings(check.NOT_A_REQUEST, got.refused.?);
     try std.testing.expectEqual(@as(usize, 0), got.blocks.len);
     try std.testing.expectEqual(@as(usize, 0), got.pointers.len);
@@ -238,17 +249,17 @@ test "chain.beef: pointerOf over a BEEF's bytes is the check over a body of thos
     defer arena.deinit();
     const a = arena.allocator();
     var s = Mem{ .a = a };
-    const st = try chainState(a, &s, 170, try unhex(a, header170));
+    try chainState(a, &s, 170, try unhex(a, header170));
     const f = try forms(a);
     for ([_][]const u8{ f.atomic, f.subject }, [_][]const u8{ "atomic", "subject" }) |bytes, form| {
-        const p = switch (try check.pointerOf(a, s.reader(), st, bytes)) {
+        const p = switch (try check.pointerOf(a, s.reader(), bytes)) {
             .pass => |x| x,
             .refused => |why| {
                 std.debug.print("refused: {s}\n", .{why});
                 return error.TestUnexpectedResult;
             },
         };
-        const c = try check.check(a, s.reader(), st, try request(a, bytes));
+        const c = try check.check(a, s.reader(), try request(a, bytes));
         try std.testing.expectEqual(@as(?[]const u8, null), c.refused);
         try std.testing.expectEqualSlices(u8, try cbor.encode(a, bodyOf(c.package)), try cbor.encode(a, p.envelope));
         try std.testing.expectEqual(@as(usize, 1), c.pointers.len);
@@ -270,8 +281,9 @@ test "chain.beef: pointerOf over a BEEF's bytes is the check over a body of thos
         try std.testing.expectEqualSlices(u8, bytes, Value.bytesOf(try check.restore(a, view.reader(), p.envelope, &.{p.pointer})).?);
     }
     // Bytes that are not a BEEF; and no chain state: refused, nothing named.
-    try std.testing.expectEqualStrings(check.NOT_A_BEEF, (try check.pointerOf(a, s.reader(), st, "not a beef")).refused);
-    const none = try check.pointerOf(a, s.reader(), null, f.atomic);
+    try std.testing.expectEqualStrings(check.NOT_A_BEEF, (try check.pointerOf(a, s.reader(), "not a beef")).refused);
+    var empty = Mem{ .a = a };
+    const none = try check.pointerOf(a, empty.reader(), f.atomic);
     try std.testing.expect(contains(none.refused, "chain state"));
 }
 
@@ -312,12 +324,12 @@ test "chain.beef: the BEEF proven, always (#121) — an unproven child of a prov
     @memset(header, 0);
     header[0] = 1;
     header[36..68].* = cidm.dblSha256(&(sib ++ ptxid));
-    const st = try chainState(a, &s, 200, header);
+    try chainState(a, &s, 200, header);
 
     // The child spends output 0 (OP_TRUE: an empty unlocking script verifies); unmined.
     const child = try txOf(a, ptxid, 0, &.{}, &.{&.{0x51}});
     const v1 = try std.mem.concat(a, u8, &.{ &.{ 1, 0, 0xbe, 0xef, 1 }, bump.items, &.{2}, parent, &.{ 1, 0 }, child, &.{0} });
-    const got = try check.check(a, s.reader(), st, try request(a, v1));
+    const got = try check.check(a, s.reader(), try request(a, v1));
     try std.testing.expectEqual(@as(?[]const u8, null), got.refused);
     try s.hold(got);
     const rec = try cbor.decode(a, s.m.get(got.pointers[0]).?);
@@ -335,8 +347,8 @@ test "chain.beef: the BEEF proven, always (#121) — an unproven child of a prov
 
     const held = s.count();
     const refusedWith = struct {
-        fn f(al: std.mem.Allocator, ms: *Mem, state: []const u8, bytes: []const u8, name: []const u8) !void {
-            const r = try check.check(al, ms.reader(), state, try request(al, bytes));
+        fn f(al: std.mem.Allocator, ms: *Mem, bytes: []const u8, name: []const u8) !void {
+            const r = try check.check(al, ms.reader(), try request(al, bytes));
             try std.testing.expect(r.refused != null);
             if (!std.mem.startsWith(u8, r.refused.?, name)) {
                 std.debug.print("refused: {s}, expected {s}\n", .{ r.refused.?, name });
@@ -348,52 +360,38 @@ test "chain.beef: the BEEF proven, always (#121) — an unproven child of a prov
     // Another child, alone: no BUMP, its parent not in the BEEF (Atomic BEEF) — MissingInput.
     const lone = try txOf(a, ptxid, 0, &.{}, &.{&.{ 0x51, 0x51 }});
     const ltxid = beef.txidOf(lone);
-    try refusedWith(a, &s, st, try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &ltxid, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, lone, &.{0} }), "MissingInput");
+    try refusedWith(a, &s, try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &ltxid, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, lone, &.{0} }), "MissingInput");
     // The parent as a txid-only entry (V2): UnknownTxidOnly (nothing is known beside the BEEF).
-    try refusedWith(a, &s, st, try std.mem.concat(a, u8, &.{ &.{ 2, 0, 0xbe, 0xef, 0, 2, 2 }, &ptxid, &.{0}, lone }), "UnknownTxidOnly");
+    try refusedWith(a, &s, try std.mem.concat(a, u8, &.{ &.{ 2, 0, 0xbe, 0xef, 0, 2, 2 }, &ptxid, &.{0}, lone }), "UnknownTxidOnly");
     // A child spending output 1 (OP_FALSE): ScriptFailed.
     const fails = try txOf(a, ptxid, 1, &.{}, &.{&.{0x51}});
-    try refusedWith(a, &s, st, try std.mem.concat(a, u8, &.{ &.{ 1, 0, 0xbe, 0xef, 1 }, bump.items, &.{2}, parent, &.{ 1, 0 }, fails, &.{0} }), "ScriptFailed");
+    try refusedWith(a, &s, try std.mem.concat(a, u8, &.{ &.{ 1, 0, 0xbe, 0xef, 1 }, bump.items, &.{2}, parent, &.{ 1, 0 }, fails, &.{0} }), "ScriptFailed");
     // Nothing of the refused ones is named.
     try std.testing.expectEqual(held, s.count());
     try std.testing.expect(!s.has(try beef.txCid(a, ltxid)));
 }
 
-/// A chain state with one header at `height` and the transactions it holds (`txs`: txid → its
-/// bitcoin-tx block), some of them `rejected` (txid → a settlement record) — the chain app's shape.
-fn chainStateHolding(a: std.mem.Allocator, s: *Mem, height: u32, header: []const u8, txs: []const []const u8, rejected: []const []const u8) ![]u8 {
+/// The chain app's facts (plan-facts-index step 4) with one header at `height` and the transactions
+/// it holds (`chain/tx/<txid>`, each bitcoin-tx block stored), some of them `rejected`.
+fn chainStateHolding(a: std.mem.Allocator, s: *Mem, height: u32, header: []const u8, txs: []const []const u8, rejected: []const []const u8) !void {
     const hc = try cidm.ofBitcoin(a, cidm.BITCOIN_BLOCK, header);
     try s.putBlock(hc, header);
-    var f = mst.Forest.init(a, .{ .ctx = s, .get = Mem.get });
-    var key: [4]u8 = undefined;
-    std.mem.writeInt(u32, &key, height, .big);
-    const hroot = try f.put(null, &key, cbor.cidv(hc));
-    try f.flush(hroot, .{ .ctx = s, .put = Mem.sinkPut });
-    var troot: ?[]const u8 = null;
+    var hf = cbor.MapBuilder.init(a);
+    try hf.put("height", cbor.int(height));
+    try hf.put("header", cbor.cidv(hc));
+    try s.fact(try std.fmt.allocPrint(a, "chain/header/{d:0>10}", .{height}), hf.value());
+    var tf = cbor.MapBuilder.init(a);
+    try tf.put("height", cbor.int(height));
+    try s.fact("chain/tip", tf.value());
     for (txs) |raw| {
         const txid = beef.txidOf(raw);
-        const c = try beef.txCid(a, txid);
-        try s.putBlock(c, raw);
-        troot = try f.put(troot, &txid, cbor.cidv(c));
+        try s.putBlock(try beef.txCid(a, txid), raw);
+        var rej = false;
+        for (rejected) |r| rej = rej or std.mem.eql(u8, r, raw);
+        var m = cbor.MapBuilder.init(a);
+        try m.put("status", cbor.string(if (rej) "rejected" else "pending"));
+        try s.fact(try std.fmt.allocPrint(a, "chain/tx/{s}", .{&chain.header.toHex(txid)}), m.value());
     }
-    if (troot) |r| try f.flush(r, .{ .ctx = s, .put = Mem.sinkPut });
-    var rroot: ?[]const u8 = null;
-    for (rejected) |raw| {
-        var rm = cbor.MapBuilder.init(a);
-        try rm.put("status", cbor.string("rejected"));
-        const rc = try s.put(rm.value());
-        rroot = try f.put(rroot, &beef.txidOf(raw), cbor.cidv(rc));
-    }
-    if (rroot) |r| try f.flush(r, .{ .ctx = s, .put = Mem.sinkPut });
-    var maps = cbor.MapBuilder.init(a);
-    try maps.put("headers", cbor.optCid(hroot) orelse .null);
-    try maps.put("txs", cbor.optCid(troot) orelse .null);
-    try maps.put("rejected", cbor.optCid(rroot) orelse .null);
-    var m = cbor.MapBuilder.init(a);
-    try m.put("kind", cbor.string("chain-state"));
-    try m.put("network", cbor.string("main"));
-    try m.put("maps", maps.value());
-    return s.put(m.value());
 }
 
 test "chain.beef: a BEEF may name a transaction the instance holds by txid alone (2026-11-07) — held proven or unproven passes; unknown or rejected is refused, nothing stored" {
@@ -411,7 +409,7 @@ test "chain.beef: a BEEF may name a transaction the instance holds by txid alone
     const header = try a.alloc(u8, 80);
     @memset(header, 0);
     header[0] = 1;
-    const st = try chainStateHolding(a, &s, 200, header, &.{ mined, pending, dropped }, &.{dropped});
+    try chainStateHolding(a, &s, 200, header, &.{ mined, pending, dropped }, &.{dropped});
 
     const v2With = struct {
         /// V2: the parent txid-only, then the child raw.
@@ -420,8 +418,8 @@ test "chain.beef: a BEEF may name a transaction the instance holds by txid alone
         }
     }.f;
     const passes = struct {
-        fn f(al: std.mem.Allocator, ms: *Mem, state: []const u8, bytes: []const u8) !void {
-            const r = try check.check(al, ms.reader(), state, try request(al, bytes));
+        fn f(al: std.mem.Allocator, ms: *Mem, bytes: []const u8) !void {
+            const r = try check.check(al, ms.reader(), try request(al, bytes));
             if (r.refused) |why| {
                 std.debug.print("refused: {s}\n", .{why});
                 return error.TestUnexpectedResult;
@@ -436,8 +434,8 @@ test "chain.beef: a BEEF may name a transaction the instance holds by txid alone
         }
     }.f;
     const refusedWith = struct {
-        fn f(al: std.mem.Allocator, ms: *Mem, state: []const u8, bytes: []const u8, name: []const u8) !void {
-            const r = try check.check(al, ms.reader(), state, try request(al, bytes));
+        fn f(al: std.mem.Allocator, ms: *Mem, bytes: []const u8, name: []const u8) !void {
+            const r = try check.check(al, ms.reader(), try request(al, bytes));
             try std.testing.expect(r.refused != null);
             if (!std.mem.startsWith(u8, r.refused.?, name)) {
                 std.debug.print("refused: {s}, expected {s}\n", .{ r.refused.?, name });
@@ -449,9 +447,9 @@ test "chain.beef: a BEEF may name a transaction the instance holds by txid alone
 
     // A child of the held, unproven transaction, the parent by txid: admitted; its record marks it "txid".
     const c1 = try txOf(a, beef.txidOf(pending), 0, &.{}, &.{&.{ 0x51, 0x51 }});
-    try passes(a, &s, st, try v2With(a, pending, c1));
+    try passes(a, &s, try v2With(a, pending, c1));
     {
-        const r = try check.check(a, s.reader(), st, try request(a, try v2With(a, pending, c1)));
+        const r = try check.check(a, s.reader(), try request(a, try v2With(a, pending, c1)));
         var view = Mem{ .a = a };
         try view.hold(r);
         const rec = try cbor.decode(a, view.m.get(r.pointers[0]).?);
@@ -462,22 +460,22 @@ test "chain.beef: a BEEF may name a transaction the instance holds by txid alone
     }
     // A child of the held, proven transaction, the parent by txid: admitted.
     const c2 = try txOf(a, beef.txidOf(mined), 0, &.{}, &.{&.{ 0x51, 0x52 }});
-    try passes(a, &s, st, try v2With(a, mined, c2));
+    try passes(a, &s, try v2With(a, mined, c2));
     // A held parent not named at all (an Atomic BEEF of the child alone): its source is held, admitted.
     const c3 = try txOf(a, beef.txidOf(pending), 0, &.{}, &.{&.{ 0x51, 0x53 }});
     const c3id = beef.txidOf(c3);
-    try passes(a, &s, st, try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &c3id, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, c3, &.{0} }));
+    try passes(a, &s, try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &c3id, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, c3, &.{0} }));
 
     const before = s.count();
     // A txid-only entry for a transaction not held: UnknownTxidOnly.
     const c4 = try txOf(a, beef.txidOf(stranger), 0, &.{}, &.{&.{ 0x51, 0x54 }});
-    try refusedWith(a, &s, st, try v2With(a, stranger, c4), "UnknownTxidOnly");
+    try refusedWith(a, &s, try v2With(a, stranger, c4), "UnknownTxidOnly");
     // For a held but rejected one: UnknownTxidOnly too.
     const c5 = try txOf(a, beef.txidOf(dropped), 0, &.{}, &.{&.{ 0x51, 0x55 }});
-    try refusedWith(a, &s, st, try v2With(a, dropped, c5), "UnknownTxidOnly");
+    try refusedWith(a, &s, try v2With(a, dropped, c5), "UnknownTxidOnly");
     // A raw child of a stranger with no parent: MissingInput, as before.
     const c4id = beef.txidOf(c4);
-    try refusedWith(a, &s, st, try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &c4id, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, c4, &.{0} }), "MissingInput");
+    try refusedWith(a, &s, try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &c4id, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, c4, &.{0} }), "MissingInput");
     try std.testing.expectEqual(before, s.count());
     try std.testing.expect(!s.has(try beef.txCid(a, c4id)));
 }

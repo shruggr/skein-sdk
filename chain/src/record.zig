@@ -4,7 +4,7 @@
 //! BEEF a package carries on a route whose filters name `kernel.beef`: each
 //! transaction stored once as its `bitcoin-tx` block (CID = txid), each BUMP
 //! as the raw block of its bytes (and the merkle nodes it reveals), every BUMP
-//! checked against the headers in `chain/state`.
+//! checked against the chain app's header facts (`chain/header/<height>`).
 //!
 //! The envelope is not BEEF (#146). Where the bytes were (an http body, a
 //! field of a dag-cbor body) the door puts the envelope, a map beside the link
@@ -179,7 +179,7 @@ pub fn subjectOf(e: Envelope, rec: Value) ?[32]u8 {
 }
 
 /// Per transaction (the record's order), the index of the BUMP that proves it (the door checked
-/// it against chain/state's headers), or null: it entered unproven.
+/// it against the chain app's header facts), or null: it entered unproven.
 pub fn provenBy(a: std.mem.Allocator, rec: Value) ![]?usize {
     const txs = rec.getArray("txs") orelse return error.NotARecord;
     const out = try a.alloc(?usize, txs.len);

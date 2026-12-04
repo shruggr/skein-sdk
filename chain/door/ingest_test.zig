@@ -75,8 +75,13 @@ fn reader(ms: *chain.store.MemStore) check.Reader {
             const b = m.store().tryGet(a, c) orelse return null;
             return try a.dupe(u8, b);
         }
+        fn latest(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
+            const m: *chain.store.MemStore = @ptrCast(@alignCast(ctx));
+            const v = (try m.store().latest(a, name)) orelse return null;
+            return try chain.cbor.encode(a, v);
+        }
     };
-    return .{ .ctx = ms, .get = G.get };
+    return .{ .ctx = ms, .get = G.get, .latest = G.latest };
 }
 
 fn request(a: std.mem.Allocator, body: []const u8) !cbor.Value {
@@ -92,7 +97,7 @@ fn request(a: std.mem.Allocator, body: []const u8) !cbor.Value {
     return m.value();
 }
 
-const World = struct { ms: chain.store.MemStore, state: []const u8, beef: []const u8 };
+const World = struct { ms: chain.store.MemStore, beef: []const u8 };
 
 /// A regtest chain to 1 whose block holds the funding alone; the chain state knowing the header;
 /// the BEEF {funding proven, child unproven}.
@@ -100,18 +105,17 @@ fn world(a: std.mem.Allocator) !World {
     var ms = chain.store.MemStore.init(std.testing.allocator);
     const f = try funding(a);
     const child = try spend(a, &f.tx);
-    var st = try State.load(a, ms.store(), null, .regtest);
+    var st = State.init(a, ms.store(), .regtest, "chain");
     _ = try st.addHeaders(&.{&mine(hdr.hash(&chain.chain.Network.regtest.genesis()), f.txid, 1_700_000_600)}, null);
-    const state = try st.save();
     const bumps = try a.dupe(bsvz.spv.MerklePath, &.{try bsvz.spv.MerklePath.parse(a, try soloPath(a, 1, f.txid))});
     const b = try chain.beef.serialize(a, .{ .version = chain.beef.V2, .atomic = child.txid, .bumps = bumps, .entries = try a.dupe(chain.beef.Entry, &.{
         .{ .txid = f.txid, .format = .raw_with_bump, .bump = 0, .raw = f.raw, .tx = f.tx },
         .{ .txid = child.txid, .format = .raw, .raw = child.raw, .tx = child.tx },
     }) });
-    return .{ .ms = ms, .state = state, .beef = b };
+    return .{ .ms = ms, .beef = b };
 }
 
-test "skein next: a valid BEEF proved once at the check and recorded from the slot without proving again — the same chain state as a full ingest of the bytes" {
+test "skein next: a valid BEEF proved once at the check and recorded from the slot without proving again — the same facts as a full ingest of the bytes" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -119,7 +123,7 @@ test "skein next: a valid BEEF proved once at the check and recorded from the sl
     defer w.ms.deinit();
 
     const calls0 = chain.spv.calls;
-    const out = try check.check(a, reader(&w.ms), w.state, try request(a, w.beef));
+    const out = try check.check(a, reader(&w.ms), try request(a, w.beef));
     try std.testing.expect(out.refused == null);
     try std.testing.expectEqual(calls0 + 1, chain.spv.calls); // the check proved it
     // COMMIT writes the blocks the check named, and the entry carries the envelope in its slot
@@ -131,20 +135,25 @@ test "skein next: a valid BEEF proved once at the check and recorded from the sl
     const door = try chain.cbor.decode(a, try cbor.encode(a, slot.value()));
     const envs = door.getArray("chain").?;
     try std.testing.expectEqual(@as(usize, 1), envs.len);
-    var st = try State.load(a, w.ms.store(), w.state, .regtest);
+    var st = State.init(a, w.ms.store(), .regtest, "chain");
     st.now = 5;
     const got = try st.ingestChecked(envs[0]);
     try std.testing.expectEqual(calls0 + 1, chain.spv.calls); // not proved again
     try std.testing.expectEqual(chain.state.Status.unproven, got.status);
     try std.testing.expectEqual(@as(usize, 1), got.registered.len);
-    const checked_state = try st.save();
 
-    // The same bytes through a full ingest: verified (one more call), the same state.
-    var st2 = try State.load(a, w.ms.store(), w.state, .regtest);
+    // The same bytes through a full ingest on a second world: verified (one more call), the same facts.
+    var w2 = try world(a);
+    defer w2.ms.deinit();
+    var st2 = State.init(a, w2.ms.store(), .regtest, "chain");
     st2.now = 5;
     _ = try st2.ingest(w.beef);
     try std.testing.expectEqual(calls0 + 2, chain.spv.calls);
-    try std.testing.expectEqualStrings(try st2.save(), checked_state);
+    try std.testing.expectEqual(w.ms.factCount(), w2.ms.factCount());
+    for (w.ms.fact_rows.items, w2.ms.fact_rows.items) |x, y| {
+        try std.testing.expectEqualStrings(x.name, y.name);
+        try std.testing.expectEqualSlices(u8, x.record, y.record);
+    }
 }
 
 test "skein next: a BEEF whose child lacks its source is refused at the check — nothing named to store" {
@@ -157,7 +166,7 @@ test "skein next: a BEEF whose child lacks its source is refused at the check �
     const child = try spend(a, &f.tx);
     const lone = try chain.beef.serialize(a, .{ .version = chain.beef.V2, .atomic = child.txid, .bumps = &.{}, .entries = try a.dupe(chain.beef.Entry, &.{.{ .txid = child.txid, .format = .raw, .raw = child.raw, .tx = child.tx }}) });
     const before = w.ms.count();
-    const out = try check.check(a, reader(&w.ms), w.state, try request(a, lone));
+    const out = try check.check(a, reader(&w.ms), try request(a, lone));
     try std.testing.expect(out.refused != null);
     try std.testing.expect(std.mem.startsWith(u8, out.refused.?, "MissingInput"));
     try std.testing.expectEqual(@as(usize, 0), out.blocks.len);

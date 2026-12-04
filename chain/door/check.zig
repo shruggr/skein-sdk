@@ -1,22 +1,21 @@
 //! The chain app's BEEF check (skein next, SPEC.md section 6: `chain.beef`, a row's `checks`
 //! entry). Moved out of the skein kernel (kernel-zig/src/door.zig `kernel.beef`, at skein v0.9.1)
-//! into this library, which the chain app's check function calls: the kernel keeps no BEEF code and
-//! names no `chain/state`.
+//! into this library, which the chain app's check function calls: the kernel keeps no BEEF code.
 //!
-//! `check(a, r, state, package)`: the package as CHECK hands it to the row's checks — a request
+//! `check(a, r, package)`: the package as CHECK hands it to the row's checks — a request
 //! record {kind: "request", payload: {…, body}, signature?} whose WHOLE body is a BEEF (its bytes
 //! start with a BEEF pattern, beef.zig `patterns`, and parse); anything else is refused: a body that
 //! is not a BEEF (no field of it is looked into), an event record (an event that carries a BEEF has
 //! its row's own check call the chain app's `validate`). No sniffing (skein next, chain stage
 //! 2026-11-30).
 //!
-//! `pointerOf(a, r, state, bytes)`: one BEEF's bytes, the check's work — used by `check` (the body)
+//! `pointerOf(a, r, bytes)`: one BEEF's bytes, the check's work — used by `check` (the body)
 //! and by the chain app's `validate` (another app's check hands it a BEEF from a field it knows).
 //! The BEEF is proven, always: skein-sdk's verifier (chain/src/spv.zig `verify`) over the BEEF alone
 //! — every BUMP's root the header's at its height in the chain state, every transaction no BUMP
 //! proves spending only transactions before it in the BEEF (or held) with its scripts verified, a
-//! txid-only entry only for a transaction the instance HOLDS (the chain state's `txs`, not
-//! `rejected`). Any error refuses it (its name first), as does no chain state. Passed: the envelope
+//! txid-only entry only for a transaction the instance HOLDS (a `chain/tx/<txid>` fact, not
+//! rejected; plan-facts-index step 4). Any error refuses it (its name first), as does no header yet. Passed: the envelope
 //! (beef.zig `envelope`), the blocks to store — each transaction as its `bitcoin-tx` block, each BUMP
 //! as the raw block of its bytes and the merkle nodes it reveals, the pointer record (beef.zig
 //! `record`) — and the pointer record's CID. `check` hands the package back with the body replaced
@@ -32,10 +31,14 @@ const chain = @import("chain");
 pub const beef = @import("beef.zig");
 const Value = cbor.Value;
 
-/// Blocks by CID (the chain app's store, as its program reads it): null when absent.
+/// The chain app's store as its program reads it: blocks by CID (null when absent), and the latest
+/// fact under a name (its record's dag-cbor; null when none) — plan-facts-index step 4: the chain
+/// state is facts. `app`: the chain app's name (its facts are under it).
 pub const Reader = struct {
     ctx: *anyopaque,
     get: *const fn (ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8,
+    latest: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8,
+    app: []const u8 = "chain",
 };
 
 /// A block the check stores (CID, bytes).
@@ -59,49 +62,39 @@ pub const NOT_A_REQUEST = "not a request: chain.beef takes a request whose whole
 /// `pointerOf`'s refusal of bytes that start with no BEEF pattern.
 pub const NOT_A_BEEF = "not a BEEF: the bytes start with no BEEF pattern";
 
-/// The chain state's headers, read only: {kind: "chain-state", maps: {headers: <MST root>, txs,
-/// rejected}}, the map height (u32 big-endian) → the header (a bitcoin-block link) on its best chain.
+/// The chain app's facts, read only (plan-facts-index step 4): the headers on its best chain
+/// (`<app>/header/<height>` at or below the latest `<app>/tip`) and what it holds (`<app>/tx/<txid>`).
 pub const Headers = struct {
     r: Reader,
-    root: ?[]const u8,
-    /// The chain state's `txs` (txid → its bitcoin-tx block) and `rejected` (txid → its settlement
-    /// record) maps: what the instance HOLDS, the one thing a BEEF may name by txid alone.
-    txs: ?[]const u8 = null,
-    rejected: ?[]const u8 = null,
-    forest: mst.Forest,
+    tip: u32,
 
-    fn blockGet(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8 {
-        const h: *Headers = @ptrCast(@alignCast(ctx));
-        return h.r.get(h.r.ctx, a, cid);
+    fn fact(h: *Headers, a: std.mem.Allocator, name: []const u8) !?Value {
+        const b = (try h.r.latest(h.r.ctx, a, name)) orelse return null;
+        return cbor.decode(a, b) catch null;
     }
 
-    /// The headers of the chain state record `state`; null when it is none.
-    pub fn open(a: std.mem.Allocator, r: Reader, state: []const u8) !?*Headers {
-        const b = (try r.get(r.ctx, a, state)) orelse return null;
-        const v = cbor.decode(a, b) catch return null;
-        if (!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", "chain-state")) return null;
-        const maps = v.get("maps") orelse return null;
+    /// The chain app's facts; null before any header was taken (no `<app>/tip`).
+    pub fn open(a: std.mem.Allocator, r: Reader) !?*Headers {
         const h = try a.create(Headers);
-        h.* = .{ .r = r, .root = Value.cidOf(maps.get("headers")), .txs = Value.cidOf(maps.get("txs")), .rejected = Value.cidOf(maps.get("rejected")), .forest = undefined };
-        h.forest = mst.Forest.init(a, .{ .ctx = h, .get = blockGet });
+        h.* = .{ .r = r, .tip = 0 };
+        const t = (try h.fact(a, try std.fmt.allocPrint(a, "{s}/tip", .{r.app}))) orelse return null;
+        h.tip = std.math.cast(u32, Value.intOf(t.get("height")) orelse return null) orelse return null;
         return h;
     }
 
-    /// A transaction the instance holds — the chain state holds it and it is not rejected — its raw
+    /// A transaction the instance holds — a status fact names it and it is not rejected — its raw
     /// bytes; null otherwise.
     pub fn held(h: *Headers, a: std.mem.Allocator, txid: [32]u8) !?[]const u8 {
-        const v = (try h.forest.get(a, h.txs, &txid)) orelse return null;
-        if ((try h.forest.get(a, h.rejected, &txid)) != null) return null;
-        const c = Value.cidOf(v) orelse return null;
-        return (try h.r.get(h.r.ctx, a, c)) orelse null;
+        const v = (try h.fact(a, try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ h.r.app, &chain.header.toHex(txid) }))) orelse return null;
+        if (std.mem.eql(u8, Value.str(v.get("status")) orelse "", "rejected")) return null;
+        return (try h.r.get(h.r.ctx, a, try beef.txCid(a, txid))) orelse null;
     }
 
-    /// The header at `height`: its CID and its merkle root; null when the chain state has none there.
+    /// The header at `height` on the best chain: its CID and its merkle root; null when none there.
     pub fn at(h: *Headers, a: std.mem.Allocator, height: u32) !?struct { cid: []const u8, root: [32]u8 } {
-        var key: [4]u8 = undefined;
-        std.mem.writeInt(u32, &key, height, .big);
-        const v = (try h.forest.get(a, h.root, &key)) orelse return null;
-        const c = Value.cidOf(v) orelse return null;
+        if (height == 0 or height > h.tip) return null;
+        const v = (try h.fact(a, try std.fmt.allocPrint(a, "{s}/header/{d:0>10}", .{ h.r.app, height }))) orelse return null;
+        const c = Value.cidOf(v.get("header")) orelse return null;
         const raw = (try h.r.get(h.r.ctx, a, c)) orelse return null;
         if (raw.len != 80) return null;
         return .{ .cid = c, .root = raw[36..68].* };
@@ -127,12 +120,12 @@ const Keep = struct {
     }
 };
 
-/// One BEEF's bytes `b` proven against the chain state record `state` (null: none yet — refused):
+/// One BEEF's bytes `b` proven against the chain app's facts (none yet — no header taken — refused):
 /// its envelope, the blocks to store and its pointer record (above). Nothing is stored here.
-pub fn pointerOf(a: std.mem.Allocator, r: Reader, state: ?[]const u8, b: []const u8) !Pointed {
+pub fn pointerOf(a: std.mem.Allocator, r: Reader, b: []const u8) !Pointed {
     if (beef.recognize(b) == null) return .{ .refused = NOT_A_BEEF };
     const d = beef.parse(a, b) catch return .{ .refused = "a BEEF that does not decode (it starts with a BEEF pattern)" };
-    const h = (if (state) |s| try Headers.open(a, r, s) else null) orelse return .{ .refused = "no chain state (the chain app has seen no header)" };
+    const h = (try Headers.open(a, r)) orelse return .{ .refused = "no chain state (the chain app has seen no header)" };
     const proven = spv(a, h, b, d) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .refused = try std.fmt.allocPrint(a, "{s}: {s}", .{ @errorName(e), spvWhy(e) }) },
@@ -217,15 +210,14 @@ fn spvWhy(e: anyerror) []const u8 {
     };
 }
 
-/// The check (above). `state`: the chain state record's CID (the chain app's head `chain/state`), or
-/// null when it has none.
-pub fn check(a: std.mem.Allocator, r: Reader, state: ?[]const u8, package: Value) !Out {
+/// The check (above), over the chain app's facts.
+pub fn check(a: std.mem.Allocator, r: Reader, package: Value) !Out {
     if (package != .map) return refusal(package, "the package is not a map");
     if (!std.mem.eql(u8, Value.str(package.get("kind")) orelse "", "request")) return refusal(package, NOT_A_REQUEST);
     const payload = package.get("payload") orelse return refusal(package, "a request with no payload");
     const body = Value.bytesOf(payload.get("body") orelse .null) orelse return refusal(package, NOT_A_BEEF_BODY);
     if (beef.recognize(body) == null) return refusal(package, NOT_A_BEEF_BODY);
-    const got = switch (try pointerOf(a, r, state, body)) {
+    const got = switch (try pointerOf(a, r, body)) {
         .refused => |why| return refusal(package, why),
         .pass => |x| x,
     };

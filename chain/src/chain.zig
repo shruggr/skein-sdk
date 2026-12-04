@@ -1,7 +1,8 @@
-//! Our own chain tracker over records: headers are `bitcoin-block` blocks
-//! (the CID is the block hash); the `headers` map names the best chain
-//! (height → header), anchored at the network's genesis header — a constant
-//! here, never an input: every header from any sender must chain back to it.
+//! Our own chain tracker over facts (plan-facts-index step 4): headers are
+//! `bitcoin-block` blocks (the CID is the block hash); the best chain is the
+//! header facts `<app>/header/<height>` at or below the latest `<app>/tip`
+//! (facts.zig), anchored at the network's genesis header — a constant here,
+//! never an input: every header from any sender must chain back to it.
 //! A run of headers attaches BY HEIGHT (plan-facts-index step 3): the run
 //! names the height of its first header (`from`), or else follows the tip,
 //! and its first header's parent hash must be our header's at the height
@@ -17,9 +18,9 @@
 const std = @import("std");
 const hdr = @import("header.zig");
 const store_mod = @import("store.zig");
+const facts = @import("facts.zig");
 
 const Store = store_mod.Store;
-const Map = store_mod.Map;
 
 pub const Error = error{ Unconnected, BadLink, BadTarget, BadPow, InvalidHeader, BadRecord };
 
@@ -47,77 +48,80 @@ pub const Network = enum {
 
 pub const Loaded = struct { height: u32, raw: [hdr.size]u8, hash: [32]u8 };
 
+/// The fact a header was stated as (plan-facts-index step 4): `<app>/header/<height>` {height, hash,
+/// header, root}.
+pub const HeaderFact = struct { height: u32, hash: [32]u8, header: []const u8, root: [32]u8 };
+
 pub const Chain = struct {
     arena: std.mem.Allocator,
     store: Store,
-    /// height (4 bytes, big-endian) → header (bitcoin-block link)
-    headers: *Map,
     network: Network,
+    /// The chain app's name: its facts are under it.
+    app: []const u8 = "chain",
+
+    /// The latest `<app>/tip` {height, hash}, or null before any header run was taken.
+    pub fn tipFact(self: Chain) !?struct { height: u32, hash: [32]u8 } {
+        const v = (try self.store.latest(self.arena, try facts.tipName(self.arena, self.app))) orelse return null;
+        const h = std.math.cast(u32, v.getUint("height") orelse return error.BadRecord) orelse return error.BadRecord;
+        return .{ .height = h, .hash = hdr.fromHex(v.getText("hash") orelse return error.BadRecord) catch return error.BadRecord };
+    }
+
+    /// The best chain's tip height, or null before any header run was taken.
+    pub fn tip(self: Chain) !?u32 {
+        return if (try self.tipFact()) |t| t.height else null;
+    }
+
+    /// The latest header fact at `height` when that height is on our best chain (at or below the
+    /// tip: a fact above the tip, left by a heavier shorter branch, is not ours); null otherwise.
+    /// Height 0 has no fact (the genesis is the network's).
+    pub fn headerFact(self: Chain, height: u32) !?HeaderFact {
+        const t = (try self.tip()) orelse return null;
+        if (height > t) return null;
+        return self.headerFactAny(height);
+    }
+
+    /// The latest header fact at `height`, whatever the tip.
+    pub fn headerFactAny(self: Chain, height: u32) !?HeaderFact {
+        const v = (try self.store.latest(self.arena, try facts.headerName(self.arena, self.app, height))) orelse return null;
+        return .{
+            .height = height,
+            .hash = hdr.fromHex(v.getText("hash") orelse return error.BadRecord) catch return error.BadRecord,
+            .header = v.getCid("header") orelse return error.BadRecord,
+            .root = hdr.fromHex(v.getText("root") orelse return error.BadRecord) catch return error.BadRecord,
+        };
+    }
 
     pub fn at(self: Chain, height: u32) !?Loaded {
-        const c = (try self.headers.link(&store_mod.be32(height))) orelse return null;
-        const raw = try self.store.get(self.arena, c);
+        if (height == 0) {
+            const g = self.network.genesis();
+            return .{ .height = 0, .raw = g, .hash = hdr.hash(&g) };
+        }
+        const f = (try self.headerFact(height)) orelse return null;
+        const raw = try self.store.get(self.arena, f.header);
         if (raw.len != hdr.size) return error.BadRecord;
         const r: [hdr.size]u8 = raw[0..hdr.size].*;
         return .{ .height = height, .raw = r, .hash = hdr.hash(&r) };
     }
 
-    /// The best chain's tip height, or null before the anchor is in.
-    pub fn tip(self: Chain) !?u32 {
-        const k = (try self.headers.last()) orelse return null;
-        if (k.len != 4) return error.BadRecord;
-        return std.mem.readInt(u32, k[0..4], .big);
-    }
-
     /// Whether our best chain's header at `height` is the block `hash`.
     pub fn isAt(self: Chain, height: u32, hash: [32]u8) !bool {
-        const h = (try self.at(height)) orelse return false;
-        return std.mem.eql(u8, &h.hash, &hash);
+        if (height == 0) return std.mem.eql(u8, &hdr.hash(&self.network.genesis()), &hash);
+        const f = (try self.headerFact(height)) orelse return false;
+        return std.mem.eql(u8, &f.hash, &hash);
     }
 
     /// The merkle root of the best-chain header at a height: the chain
     /// tracker's one question (go-sdk ChainTracker.IsValidRootForHeight).
     pub fn rootAt(self: Chain, height: u32) !?[32]u8 {
-        const h = (try self.at(height)) orelse return null;
-        return (try hdr.Header.parse(&h.raw)).merkle_root;
-    }
-
-    fn putHeader(self: Chain, height: u32, raw: *const [hdr.size]u8) !void {
-        const cid = try self.store.putBitcoin(self.arena, .block, raw);
-        try self.headers.putLink(&store_mod.be32(height), cid);
-    }
-
-    /// The anchor: the network's genesis header at height 0, put when the chain is empty.
-    fn anchor(self: Chain) !u32 {
-        if (try self.tip()) |t| return t;
-        const g = self.network.genesis();
-        try self.putHeader(0, &g);
-        return 0;
+        if (height == 0) return (try hdr.Header.parse(&self.network.genesis())).merkle_root;
+        const f = (try self.headerFact(height)) orelse return null;
+        return f.root;
     }
 
     pub const AddResult = struct { added: u32 = 0, replaced: u32 = 0, known: u32 = 0, ignored: u32 = 0, tip: u32 = 0 };
 
-    /// A run of consecutive headers, parents first. `from`: the first header's height (null: the
-    /// run follows our tip). The first header's parent must be our best chain's header at the
-    /// height below it (error.Unconnected otherwise), or the run starts with the genesis header
-    /// itself (height 0). Checked whole first (`check`, which writes nothing), then taken: the
-    /// anchor put if the chain is empty, our headers from the fork up removed, the run's put.
-    pub fn add(self: Chain, raws: []const []const u8, from: ?u32) !AddResult {
-        const plan = try self.check(raws, from);
-        _ = try self.anchor();
-        var res = plan.res;
-        if (plan.take == 0) return res;
-        var h = plan.start;
-        while (h <= plan.old_tip) : (h += 1) {
-            if (try self.headers.remove(&store_mod.be32(h))) res.replaced += 1;
-        }
-        for (plan.run[plan.run.len - plan.take ..], 0..) |*b, j| try self.putHeader(plan.start + @as(u32, @intCast(j)), b);
-        res.added = plan.take;
-        res.tip = plan.start + res.added - 1;
-        return res;
-    }
-
-    /// What `add` does with a run, nothing written: `res` (known, ignored: not heavier than ours),
+    /// What a run comes to, nothing written (the chain app states what is taken as facts, state.zig
+    /// `addHeaders`): `res` (known, ignored: not heavier than ours),
     /// and when something is taken, the height it is taken from (`start`) and how many (`take`, the
     /// last `take` of `run`). `old_tip`: our tip (0 with nothing held: no header is removed).
     pub const Plan = struct { res: AddResult, start: u32 = 0, take: u32 = 0, old_tip: u32 = 0, run: []const [hdr.size]u8 = &.{} };
@@ -183,9 +187,9 @@ pub const Chain = struct {
 
     /// Our header's hash at a height; with nothing held, the network's genesis at 0.
     fn hashAt(self: Chain, height: u32) !?[32]u8 {
-        if (try self.at(height)) |h| return h.hash;
-        if (height == 0 and (try self.tip()) == null) return hdr.hash(&self.network.genesis());
-        return null;
+        if (height == 0) return hdr.hash(&self.network.genesis());
+        const f = (try self.headerFact(height)) orelse return null;
+        return f.hash;
     }
 };
 

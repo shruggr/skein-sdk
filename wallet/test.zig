@@ -283,19 +283,19 @@ test "merkle nodes: three transactions of one regtest block, proven by separate 
     for (&bumps, picks) |*b, i| b.* = try bumpFor(a, tree, 1002, i);
     const orders = [_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } };
     var first_nodes: ?[]const []const u8 = null;
-    var first_state: ?[]const u8 = null;
+    var first_state: ?usize = null;
     for (orders) |ord| {
         var ms = lib.store.MemStore.init(std.testing.allocator);
         defer ms.deinit();
-        var w = try lib.chainstate.State.load(a, ms.store(), null, .regtest);
+        var w = lib.chainstate.State.init(a, ms.store(), .regtest, "chain");
         _ = try w.addHeaders(try slices(a, chain), null);
         for (ord) |k| try w.putProof(leaves[@intCast(picks[k])], bumps[k]);
-        const state = try w.save();
+        const state = ms.factCount();
         const nodes = try merkleBlocks(a, &ms);
         if (first_nodes) |f| {
             try std.testing.expectEqual(f.len, nodes.len);
             for (f, nodes) |x, y| try std.testing.expectEqualStrings(x, y);
-            try std.testing.expectEqualStrings(first_state.?, state);
+            try std.testing.expectEqual(first_state.?, state);
         } else {
             first_nodes = nodes;
             first_state = state;
@@ -313,7 +313,7 @@ test "merkle nodes: three transactions of one regtest block, proven by separate 
         // root turns by its bits, one node read per level (the tree's depth, 3), no search — and the
         // siblings read are the BUMP, byte for byte.
         for (picks, bumps) |i, b| {
-            const rec = (try w.proofRecord(leaves[@intCast(i)])).?;
+            const rec = (try w.proofOf(leaves[@intCast(i)])).?;
             try std.testing.expectEqual(lib.merkle.Position{ .depth = 3, .offset = i }, rec.pos);
             var cs = CountingStore{ .inner = ms.store() };
             const got = (try lib.merkle.pathFor(a, cs.store(), root, 1002, leaves[@intCast(i)], rec.pos)).?;
@@ -331,12 +331,13 @@ test "merkle nodes: three transactions of one regtest block, proven by separate 
     // at a position with another hash than its children make is a conflicting node.
     var ms = lib.store.MemStore.init(std.testing.allocator);
     defer ms.deinit();
-    var w = try lib.chainstate.State.load(a, ms.store(), null, .regtest);
+    var w = lib.chainstate.State.init(a, ms.store(), .regtest, "chain");
     _ = try w.addHeaders(try slices(a, chain), null);
     var bad = try bumps[0].clone(a);
     bad.path[1][0].hash.?.bytes[0] ^= 1;
-    try std.testing.expectError(error.RootMismatch, w.putProof(leaves[1], bad));
-    try std.testing.expectEqual(@as(usize, 0), (try merkleBlocks(a, &ms)).len);
+    // skein-sdk step 4: recorded under the root it proves, which is not the header's: not proven here.
+    try w.putProof(leaves[1], bad);
+    try std.testing.expect((try w.proofFor(leaves[1])) == null);
     // Leaves 0 and 1 given, and their parent given too, wrongly: the same position, another hash.
     var conflict = try bumps[0].clone(a);
     const PE = std.meta.Elem(std.meta.Elem(@FieldType(bsvz.spv.MerklePath, "path")));
@@ -417,25 +418,23 @@ test "vectors: headers — fields, hash, target, work, PoW, links (go-sdk, go-ch
     for ([_]bool{ false, true }) |with_genesis| {
         var ms = lib.store.MemStore.init(std.testing.allocator);
         defer ms.deinit();
-        const maps = try lib.store.Maps.create(a, ms.store());
-        var headers_ix = maps.map(null);
-        const ch = lib.chain.Chain{ .arena = a, .store = ms.store(), .headers = &headers_ix, .network = .main };
-        const res = try ch.add(if (with_genesis) grun.items else grun.items[1..], null);
+        var st = lib.chainstate.State.init(a, ms.store(), .main, "chain");
+        const ch = st.chain();
+        const res = try st.addHeaders(if (with_genesis) grun.items else grun.items[1..], null);
         try std.testing.expectEqual(glen - 1, res.added);
         try std.testing.expectEqual(@as(u32, if (with_genesis) 1 else 0), res.known);
         try std.testing.expectEqual(glen - 1, res.tip);
         // The header's block is its hash: a bitcoin-block CID.
         const at5 = (try ch.at(5)).?;
         try std.testing.expectEqualSlices(u8, grun.items[5], &at5.raw);
-        const c5 = (try headers_ix.link(&lib.store.be32(5))).?;
+        const c5 = (try ch.headerFact(5)).?.header;
         try std.testing.expect(try ch.isAt(5, at5.hash));
         try std.testing.expectEqualSlices(u8, &at5.hash, &lib.store.bitcoinHash(c5).?);
         // Again from height 1: all known. The run far away does not follow our tip. Testnet's anchor is another chain.
-        try std.testing.expectEqual(glen - 1, (try ch.add(grun.items[1..], 1)).known);
-        try std.testing.expectError(error.Unconnected, ch.add(run.items, null));
-        var ix2 = maps.map(null);
-        const tch = lib.chain.Chain{ .arena = a, .store = ms.store(), .headers = &ix2, .network = .@"test" };
-        try std.testing.expectError(error.Unconnected, tch.add(grun.items[1..], null));
+        try std.testing.expectEqual(glen - 1, (try st.addHeaders(grun.items[1..], 1)).known);
+        try std.testing.expectError(error.Unconnected, st.addHeaders(run.items, null));
+        var tst = lib.chainstate.State.init(a, ms.store(), .@"test", "tchain");
+        try std.testing.expectError(error.Unconnected, tst.addHeaders(grun.items[1..], null));
         counts.header += 1;
     }
     // Tampered copies of run[1]: each fails its check.
