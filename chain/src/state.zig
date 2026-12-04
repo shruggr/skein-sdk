@@ -17,8 +17,9 @@
 //!
 //! The maps (keys bytes, ordered bytewise; the kernel's Merkle search trees):
 //!
-//!   headers       height (u32 BE) → header (bitcoin-block)            the best chain (chain.zig)
-//!   heights       block hash → height                                 the best chain, backwards
+//!   headers       height (u32 BE) → header (bitcoin-block)            the best chain (chain.zig); "is a block
+//!                                                                     ours" is "is our header at its height
+//!                                                                     that hash" (a linkage keeps its height)
 //!   txs           txid → transaction (bitcoin-tx)                     every transaction ingested (kept: its
 //!                                                                     inputs are the kernel's `spends` edges)
 //!   proofs        txid → {block, height, depth, position, overrode?}  its block's header (a bitcoin-block link)
@@ -90,7 +91,6 @@ const spv = @import("spv.zig");
 const chain_mod = @import("chain.zig");
 const store_mod = @import("store.zig");
 const merkle = @import("merkle.zig");
-const host_mod = @import("host.zig");
 const record_mod = @import("record.zig");
 
 const Store = store_mod.Store;
@@ -99,7 +99,7 @@ const Value = cbor.Value;
 
 pub const Network = chain_mod.Network;
 
-pub const map_names = [_][]const u8{ "headers", "heights", "txs", "proofs", "proofHeights", "rejected", "unproven", "spent", "broadcasts", "parked", "watchTx" };
+pub const map_names = [_][]const u8{ "headers", "txs", "proofs", "proofHeights", "rejected", "unproven", "spent", "broadcasts", "parked", "watchTx" };
 
 /// The map `save` leaves out of the record while it is empty (the module doc, "Watchers").
 const omitted_when_empty = "watchTx";
@@ -165,7 +165,7 @@ pub const State = struct {
     /// The step's time (ms): settlement records and broadcasts are stamped with it.
     now: i64 = 0,
     /// 0.21.0: the blocks a linkage names whose place on our best chain changed this step (a reorg;
-    /// `pointAt`, `addHeaders`): the chain app raises `chain/block/<hash>` for each, and what was
+    /// `addHeaders`): the chain app raises `chain/block/<hash>` for each, and what was
     /// mined in them follows by subscription (`blockChanged`). The reorg walk at the source goes.
     blocks: std.ArrayList(BlockChange) = .empty,
     /// 0.21.0: transactions whose `input-rejected` no longer held this step (`reexamine`) and that
@@ -205,7 +205,7 @@ pub const State = struct {
     }
 
     pub fn chain(self: *State) chain_mod.Chain {
-        return .{ .arena = self.arena, .store = self.store, .headers = self.map("headers"), .heights = self.map("heights"), .network = self.network };
+        return .{ .arena = self.arena, .store = self.store, .headers = self.map("headers"), .network = self.network };
     }
 
     /// Put every new map node and a state record naming the maps' roots; → its CID. Every map is
@@ -343,7 +343,8 @@ pub const State = struct {
 
     pub fn minedStatus(self: *State, txid: [32]u8) !Status {
         const block = (try self.proofBlock(txid)) orelse return .unproven;
-        return if ((try self.chain().heightOf(block)) != null) .proven else .unproven;
+        const height = (try self.proofHeight(txid)) orelse return error.BadIndex;
+        return if (try self.chain().isAt(height, block)) .proven else .unproven;
     }
 
     /// The settlement record's CID of a rejected transaction, or null. 0.21.0: also of one a proof
@@ -476,7 +477,8 @@ pub const State = struct {
     pub fn proofFor(self: *State, txid: [32]u8) !?merkle.MerklePath {
         const r = (try self.proofRecord(txid)) orelse return null;
         const hash = store_mod.bitcoinHash(r.block) orelse return error.BadIndex;
-        const height = (try self.chain().heightOf(hash)) orelse return null;
+        const height = (try self.proofHeight(txid)) orelse return error.BadIndex;
+        if (!try self.chain().isAt(height, hash)) return null;
         const raw = try self.store.get(self.arena, r.block);
         if (raw.len != hdr.size) return error.BadRecord;
         const root = (try hdr.Header.parse(raw[0..hdr.size])).merkle_root;
@@ -505,7 +507,8 @@ pub const State = struct {
                 try b.leaves.append(a, .{ .txid = txid, .pos = r.pos });
                 return i;
             };
-            const height = (try self.st.chain().heightOf(hash)) orelse return error.MissingProof;
+            const height = (try self.st.proofHeight(txid)) orelse return error.BadIndex;
+            if (!try self.st.chain().isAt(height, hash)) return error.MissingProof;
             const raw = try self.st.store.get(a, r.block);
             if (raw.len != hdr.size) return error.BadRecord;
             var b: Block = .{ .hash = hash, .height = height, .root = (try hdr.Header.parse(raw[0..hdr.size])).merkle_root };
@@ -564,18 +567,16 @@ pub const State = struct {
 
     // ------------------------------------------------------------ headers
 
-    /// A run of headers, parents first. A heavier branch that replaces ours reverts the proofs against
-    /// the replaced headers: those blocks are listed (`blocks`, what newly changed; what was mined in
-    /// them follows in each block's step, `blockChanged`). Proofs that waited for a header (`parked`)
-    /// are tried again.
-    pub fn addHeaders(self: *State, raws: []const []const u8) !chain_mod.Chain.AddResult {
+    /// A run of headers, parents first; `from` the first one's height (null: it follows our tip;
+    /// chain.zig `add`). A heavier branch that replaces ours reverts the proofs against the replaced
+    /// headers: those blocks are listed (`blocks`, what newly changed; what was mined in them follows
+    /// in each block's step, `blockChanged`). Proofs that waited for a header (`parked`) are tried
+    /// again.
+    pub fn addHeaders(self: *State, raws: []const []const u8, from: ?u32) !chain_mod.Chain.AddResult {
         // The linked blocks the run can move (at or above the height it attaches at), as they stand.
-        var before: []const LinkedBlock = &.{};
-        if (raws.len > 0 and raws[0].len == hdr.size) {
-            const prev = (try hdr.Header.parse(raws[0][0..hdr.size])).prev_hash;
-            if (try self.chain().heightOf(prev)) |h| before = try self.linkedBlocksFrom(h + 1);
-        }
-        const res = try self.chain().add(raws);
+        const first = from orelse ((try self.chain().tip()) orelse 0) + 1;
+        const before = try self.linkedBlocksFrom(first);
+        const res = try self.chain().add(raws, from);
         if (res.added > 0) {
             try self.listChanged(before);
             try self.retryPendingProofs();
@@ -599,7 +600,7 @@ pub const State = struct {
             const block = (try self.proofBlock(txid)) orelse return error.BadIndex;
             if ((try seen.getOrPut(block)).found_existing) continue;
             const height = (try self.proofHeight(txid)) orelse return error.BadIndex;
-            const active = if (try self.chain().heightOf(block)) |hh| hh == height else false;
+            const active = try self.chain().isAt(height, block);
             try out.append(self.arena, .{ .hash = block, .height = height, .active = active });
         }
         return out.items;
@@ -611,7 +612,7 @@ pub const State = struct {
     /// mined in it follows by subscription (`chain/block/<hash>` → `blockChanged`).
     fn listChanged(self: *State, before: []const LinkedBlock) !void {
         for (before) |b| {
-            const now = if (try self.chain().heightOf(b.hash)) |hh| hh == b.height else false;
+            const now = try self.chain().isAt(b.height, b.hash);
             if (now == b.active) continue;
             var listed = false;
             for (self.blocks.items) |x| listed = listed or std.mem.eql(u8, &x.hash, &b.hash);
@@ -646,61 +647,6 @@ pub const State = struct {
             }
         }
         return out.items;
-    }
-
-    pub const Pointed = struct {
-        /// The host chain's tip height (0 for a chain with only the anchor).
-        height: u32,
-        /// The highest height where this state's best chain and the host's agree.
-        fork: u32,
-        /// Whether headers of this state's chain above the fork are not the host's (a reorg).
-        replaced: bool,
-    };
-
-    /// The host chain (shruggr/skein#156): this state's `headers` and `heights` become the host
-    /// chain record's (`host_cid`, skein-sdk `chain.host`) — pointed at, not copied. The fork is the
-    /// highest height of this state's best chain whose header the host's best chain holds at the
-    /// same height (walked back from this state's tip; an empty state forks at 0). Headers of ours
-    /// above it that the host's chain replaced revert the proofs against them, as `addHeaders` does
-    /// for a heavier branch: those transactions are unproven again and register their broadcasts
-    /// again (`reverted`); proofs that waited for a header are tried again. A record of another
-    /// network is refused (`error.NetworkMismatch`).
-    pub fn pointAt(self: *State, host_cid: []const u8) !Pointed {
-        const r = try host_mod.read(self.arena, self.store, host_cid);
-        if (r.network != self.network) return error.NetworkMismatch;
-        var hh = self.maps.map(r.headers);
-        var hs = self.maps.map(r.heights);
-        const theirs = chain_mod.Chain{ .arena = self.arena, .store = self.store, .headers = &hh, .heights = &hs, .network = self.network };
-        const host_tip = (try theirs.tip()) orelse 0;
-        const ours = self.chain();
-        const our_tip = try ours.tip();
-        var fork: u32 = 0;
-        if (our_tip) |t| {
-            var h = t;
-            while (true) {
-                const at = (try ours.at(h)) orelse return error.BadRecord;
-                if ((try theirs.heightOf(at.hash))) |x| if (x == h) {
-                    fork = h;
-                    break;
-                };
-                if (h == 0) break;
-                h -= 1;
-            }
-        }
-        const replaced = if (our_tip) |t| t > fork else false;
-        const same = !replaced and our_tip != null and our_tip.? == host_tip and
-            optEq(self.map("headers").root, r.headers) and optEq(self.map("heights").root, r.heights);
-        if (same) return .{ .height = host_tip, .fork = fork, .replaced = false };
-        const before = try self.linkedBlocksFrom(fork + 1);
-        const headers = self.map("headers");
-        const heights = self.map("heights");
-        headers.root = r.headers;
-        heights.root = r.heights;
-        headers.dirty = true;
-        heights.dirty = true;
-        try self.listChanged(before);
-        try self.retryPendingProofs();
-        return .{ .height = host_tip, .fork = fork, .replaced = replaced };
     }
 
     /// Proofs that arrived before their header (`parked`, 0.21.0: whatever the transaction's status,

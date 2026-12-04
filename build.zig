@@ -47,8 +47,8 @@
 // bsvz is a lazy URL dependency (build.zig.zon): fetched only when the chain
 // or wallet module is asked for (0.21.2: a dependent's `module("chain")` works on
 // a clean cache too — placeholders hold the names in the pass that asks for bsvz). `-Dwallet=false` leaves the wallet out (the
-// skein kernel builds that way: it needs the codecs and, for the host chain,
-// shruggr/skein#156, the chain module); `-Dwallet=false -Dchain=false` leaves
+// skein kernel builds that way: it needs the codecs and the chain module);
+// `-Dwallet=false -Dchain=false` leaves
 // both out (the codecs only: bsvz never fetched).
 const std = @import("std");
 

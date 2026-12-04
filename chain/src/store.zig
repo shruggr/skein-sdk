@@ -241,7 +241,7 @@ pub const MemStore = struct {
             std.crypto.hash.sha2.Sha256.hash(bytes, &d, .{});
             if (!std.mem.eql(u8, cid[4..36], &d)) return error.HashMismatch;
         } else if (cid.len == 24 and std.mem.eql(u8, cid[0..4], &.{ 0x01, 0x78, 0x11, 0x14 })) {
-            // git-raw, sha1: an image tree's objects (shruggr/skein#132, image.zig).
+            // git-raw, sha1: an image tree's objects (shruggr/skein#132).
             var d: [20]u8 = undefined;
             std.crypto.hash.Sha1.hash(bytes, &d, .{});
             if (!std.mem.eql(u8, cid[4..24], &d)) return error.HashMismatch;

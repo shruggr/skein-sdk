@@ -101,7 +101,7 @@ fn world(a: std.mem.Allocator) !World {
     const f = try funding(a);
     const child = try spend(a, &f.tx);
     var st = try State.load(a, ms.store(), null, .regtest);
-    _ = try st.addHeaders(&.{&mine(hdr.hash(&chain.chain.Network.regtest.genesis()), f.txid, 1_700_000_600)});
+    _ = try st.addHeaders(&.{&mine(hdr.hash(&chain.chain.Network.regtest.genesis()), f.txid, 1_700_000_600)}, null);
     const state = try st.save();
     const bumps = try a.dupe(bsvz.spv.MerklePath, &.{try bsvz.spv.MerklePath.parse(a, try soloPath(a, 1, f.txid))});
     const b = try chain.beef.serialize(a, .{ .version = chain.beef.V2, .atomic = child.txid, .bumps = bumps, .entries = try a.dupe(chain.beef.Entry, &.{

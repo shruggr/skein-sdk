@@ -99,7 +99,7 @@ fn world(a: std.mem.Allocator, s: lib.store.Store, n: u8) !World {
     const fund = try funding(a, n);
     const h1 = mine(hdr.hash(&lib.chain.Network.regtest.genesis()), fund.txid, 1_700_000_600);
     var st = try State.load(a, s, null, .regtest);
-    _ = try st.addHeaders(&.{&h1});
+    _ = try st.addHeaders(&.{&h1}, null);
     return .{ .st = st, .fund = fund, .h1 = h1 };
 }
 
@@ -160,7 +160,7 @@ test "ingest: unproven in is registered; an intermediate status changes nothing 
     const path = try soloPath(a, 2, child.txid);
     try std.testing.expectEqual(State.Outcome.pending, try w.st.applyStatus(child.txid, "MINED", path));
     try std.testing.expect(try w.st.map("parked").has(&child.txid)); // 0.21.0: parked, whatever its status
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), child.txid, 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), child.txid, 1_700_001_200)}, null);
     try std.testing.expectEqual(lib.state.Status.proven, try w.st.status(child.txid));
     try std.testing.expect(!(try w.st.map("parked").has(&child.txid)));
     // 0.21.0: the linkage is listed; what it settles is the transaction's subscription step.
@@ -194,7 +194,7 @@ test "beefOf: a proven transaction is served with its BUMP alone, its parents no
     var ms2 = lib.store.MemStore.init(std.testing.allocator);
     defer ms2.deinit();
     var st2 = try State.load(a, ms2.store(), null, .regtest);
-    _ = try st2.addHeaders(&.{&w.h1});
+    _ = try st2.addHeaders(&.{&w.h1}, null);
     const got = try st2.ingest(bytes);
     try std.testing.expectEqual(lib.state.Status.proven, got.status);
     try std.testing.expectEqual(@as(usize, 0), got.registered.len);
@@ -220,7 +220,7 @@ test "beefOf: an unproven child goes out over its proven parent; once proven, al
     // Mined at 2: the child alone, with its own BUMP; the parent no longer in it.
     _ = try w.st.applyStatus(child.txid, "MINED", try soloPath(a, 2, child.txid));
     const h2 = mine(hdr.hash(&w.h1), child.txid, 1_700_001_200);
-    _ = try w.st.addHeaders(&.{&h2});
+    _ = try w.st.addHeaders(&.{&h2}, null);
     try std.testing.expectEqual(lib.state.Status.proven, try w.st.status(child.txid));
     const bytes = (try w.st.beefOf(child.txid)).?;
     const proven = try beef.parse(a, bytes);
@@ -231,7 +231,7 @@ test "beefOf: an unproven child goes out over its proven parent; once proven, al
     var ms2 = lib.store.MemStore.init(std.testing.allocator);
     defer ms2.deinit();
     var st2 = try State.load(a, ms2.store(), null, .regtest);
-    _ = try st2.addHeaders(&.{ &w.h1, &h2 });
+    _ = try st2.addHeaders(&.{ &w.h1, &h2 }, null);
     try std.testing.expectEqual(lib.state.Status.proven, (try st2.ingest(bytes)).status);
 }
 
@@ -282,7 +282,7 @@ test "beefOf: proven parents mined in one block go out under ONE BUMP for that b
     for ([_]Tx{ c0, c1, c2 }, 0..) |c, i| _ = try w.st.applyStatus(c.txid, "MINED", try path4(a, 2, block, i));
     const root = lib.store.dblSha256(&(lib.store.dblSha256(&(block[0] ++ block[1])) ++ lib.store.dblSha256(&(block[2] ++ block[3]))));
     const h2 = mine(hdr.hash(&w.h1), root, 1_700_001_200);
-    _ = try w.st.addHeaders(&.{&h2});
+    _ = try w.st.addHeaders(&.{&h2}, null);
     for ([_]Tx{ c0, c1, c2 }) |c| try std.testing.expectEqual(lib.state.Status.proven, try w.st.status(c.txid));
     // A grandchild of the funding spending c0 and c2, unmined: it goes out over both, one BUMP.
     const g = try spendAll(a, &.{ &c0.tx, &c2.tx }, 17_000);
@@ -304,7 +304,7 @@ test "beefOf: proven parents mined in one block go out under ONE BUMP for that b
     var ms2 = lib.store.MemStore.init(std.testing.allocator);
     defer ms2.deinit();
     var st2 = try State.load(a, ms2.store(), null, .regtest);
-    _ = try st2.addHeaders(&.{ &w.h1, &h2 });
+    _ = try st2.addHeaders(&.{ &w.h1, &h2 }, null);
     _ = try st2.ingest(bytes);
     try std.testing.expectEqual(lib.state.Status.proven, try st2.status(c0.txid));
     try std.testing.expectEqual(lib.state.Status.proven, try st2.status(c2.txid));
@@ -359,7 +359,7 @@ test "ingest: out of order is sorted, then verified — a proven child before it
     // The failing shape (2026-10-22): child proven at 2 at index 0, its parent proven at 1 at index
     // 1, the unproven subject last.
     const child = try spend(a, &w.fund.tx, 0, 9_000);
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), child.txid, 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), child.txid, 1_700_001_200)}, null);
     const subj = try spend(a, &child.tx, 0, 8_000);
     const bumps = try a.dupe(bsvz.spv.MerklePath, &.{
         try bsvz.spv.MerklePath.parse(a, try soloPath(a, 2, child.txid)),
@@ -450,7 +450,7 @@ test "a rejection walks the spends; a proven competing spend is a double spend; 
     // Another spend of the funding's output 0, proven at 2: A and B double-spent.
     var st2 = try State.load(a, ms.store(), base, .regtest);
     const other = try spend(a, &w.fund.tx, 0, 7_000);
-    _ = try st2.addHeaders(&.{&mine(hdr.hash(&w.h1), other.txid, 1_700_001_200)});
+    _ = try st2.addHeaders(&.{&mine(hdr.hash(&w.h1), other.txid, 1_700_001_200)}, null);
     const g2 = try st2.ingest(try beefOf(a, &.{ .{ w.fund, 1 }, .{ other, 2 } }, &.{}));
     try std.testing.expectEqual(lib.state.Status.proven, g2.status);
     try st2.settleProven(other.txid); // its subscription step
@@ -506,7 +506,7 @@ test "a rejection's cause (0.19.0): double-spent names the proven winner, input-
     // A proven competitor of A: A double-spent by it, B and C input-rejected with A as the cause.
     var st2 = try State.load(a, ms.store(), base, .regtest);
     const other = try spend(a, &w.fund.tx, 0, 7_000);
-    _ = try st2.addHeaders(&.{&mine(hdr.hash(&w.h1), other.txid, 1_700_001_200)});
+    _ = try st2.addHeaders(&.{&mine(hdr.hash(&w.h1), other.txid, 1_700_001_200)}, null);
     _ = try st2.ingest(try beefOf(a, &.{ .{ w.fund, 1 }, .{ other, 2 } }, &.{}));
     try st2.settleProven(other.txid); // the winner's subscription step
     try std.testing.expectEqual(lib.state.Reexamined.rejected, try st2.reexamine(tb.txid)); // B: A's fact
@@ -546,7 +546,7 @@ test "a proof is the latest fact: a rejected transaction proven later is proven,
     const rejected = try w.st.save();
 
     var st2 = try State.load(a, ms.store(), rejected, .regtest);
-    _ = try st2.addHeaders(&.{&mine(hdr.hash(&w.h1), ta.txid, 1_700_001_200)});
+    _ = try st2.addHeaders(&.{&mine(hdr.hash(&w.h1), ta.txid, 1_700_001_200)}, null);
     try std.testing.expectEqual(State.Outcome.proven, try st2.applyStatus(ta.txid, "MINED", try soloPath(a, 2, ta.txid)));
     try std.testing.expectEqual(lib.state.Status.proven, try st2.status(ta.txid));
     try st2.settleProven(ta.txid); // its subscription step: its inputs' spent again
@@ -565,7 +565,7 @@ test "a reorg turns a proven transaction back to unproven, its broadcast registe
     var w = try world(a, ms.store(), 1);
     const child = try spend(a, &w.fund.tx, 0, 9_000);
     _ = try w.st.ingest(try beefOf(a, &.{.{ w.fund, 1 }}, &.{child}));
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), child.txid, 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), child.txid, 1_700_001_200)}, null);
     try std.testing.expectEqual(State.Outcome.proven, try w.st.applyStatus(child.txid, "MINED", try soloPath(a, 2, child.txid)));
     try w.st.settleProven(child.txid); // its `chain/proof` subscription step
     try std.testing.expectEqual(@as(usize, 1), w.st.changes.items.len);
@@ -578,7 +578,7 @@ test "a reorg turns a proven transaction back to unproven, its broadcast registe
     var st2 = try State.load(a, ms.store(), proven, .regtest);
     const alt1 = mine(hdr.hash(&w.h1), .{3} ** 32, 1_700_001_201);
     const alt2 = mine(hdr.hash(&alt1), .{4} ** 32, 1_700_001_202);
-    try std.testing.expectEqual(@as(u32, 1), (try st2.addHeaders(&.{ &alt1, &alt2 })).replaced);
+    try std.testing.expectEqual(@as(u32, 1), (try st2.addHeaders(&.{ &alt1, &alt2 }, 2)).replaced);
     try std.testing.expectEqual(lib.state.Status.unproven, try st2.status(child.txid));
     // 0.21.0: the block that left is listed; what was mined in it follows by its subscription step.
     try std.testing.expectEqual(@as(usize, 1), st2.blocks.items.len);
@@ -593,7 +593,7 @@ test "a reorg turns a proven transaction back to unproven, its broadcast registe
     // Mined again at 4, in another block: proven again.
     var st3 = try State.load(a, ms.store(), reverted, .regtest);
     const alt3 = mine(hdr.hash(&alt2), child.txid, 1_700_001_203);
-    _ = try st3.addHeaders(&.{&alt3});
+    _ = try st3.addHeaders(&.{&alt3}, null);
     try std.testing.expectEqual(State.Outcome.proven, try st3.applyStatus(child.txid, "MINED", try soloPath(a, 4, child.txid)));
     try std.testing.expectEqual(lib.state.Status.proven, try st3.status(child.txid));
     try st3.settleProven(child.txid);
@@ -706,159 +706,71 @@ fn regtestChain(a: std.mem.Allocator, n: usize) ![][80]u8 {
     return out;
 }
 
-test "image: a header chain in an image tree loads into an empty state — the same state as adding the headers" {
+// ------------------------------------------------------------ plan-facts-index step 3: headers attach by height
+
+test "step 3: a run attaches by height — after the tip or at `from`, its first header's parent ours at the height below; known skipped; anything else Unconnected; `check` writes nothing; a heavier branch from `from` replaces ours; a lighter one is ignored" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     var ms = lib.store.MemStore.init(std.testing.allocator);
     defer ms.deinit();
     const s = ms.store();
-    const img = lib.image;
-    // Three blocks: two full (2016 each), the last partial.
-    const hs = try regtestChain(a, 2 * img.per_block + 5);
-    const w = try img.write(a, s, hs);
-    const found = (try img.find(a, s, &w.root)).?;
-    try std.testing.expectEqual(@as(usize, 3), found.blocks.len);
-    try std.testing.expectEqual(@as(u32, @intCast(hs.len - 1)), found.tip.height);
-
+    const hs = try regtestChain(a, 5);
     var st = try State.load(a, s, null, .regtest);
-    const got = (try img.load(&st, &w.root)).?;
-    try std.testing.expectEqual(@as(u32, @intCast(hs.len)), got.headers);
-    try std.testing.expectEqual(@as(u32, @intCast(hs.len - 1)), got.tip);
-    const loaded = try st.save();
+    const ch = st.chain();
 
-    // The same chain added as a run from genesis: the same state record.
-    var st2 = try State.load(a, s, null, .regtest);
-    const runs = try a.alloc([]const u8, hs.len - 1);
-    for (hs[1..], runs) |*h, *r| r.* = h;
-    _ = try st2.addHeaders(runs);
-    try std.testing.expectEqualStrings(try st2.save(), loaded);
+    // Nothing held: the genesis alone is known; a run follows it from height 1, or names 1.
+    try std.testing.expect((try ch.tip()) == null);
+    try std.testing.expectError(error.Unconnected, ch.add(&.{&hs[2]}, null));
+    try std.testing.expectError(error.Unconnected, ch.add(&.{&hs[1]}, 2));
+    const g = try ch.add(&.{&hs[0]}, null);
+    try std.testing.expectEqual(@as(u32, 1), g.known);
+    try std.testing.expectEqual(@as(?u32, 0), try ch.tip());
+    const r1 = try ch.add(&.{ &hs[0], &hs[1], &hs[2] }, 0);
+    try std.testing.expectEqual(@as(u32, 1), r1.known);
+    try std.testing.expectEqual(@as(u32, 2), r1.added);
+    try std.testing.expectEqual(@as(u32, 2), r1.tip);
+    // Following the tip; then at `from` = tip + 1.
+    try std.testing.expectEqual(@as(u32, 3), (try ch.add(&.{&hs[3]}, null)).tip);
+    try std.testing.expectEqual(@as(u32, 4), (try ch.add(&.{&hs[4]}, 4)).tip);
+    try std.testing.expect(try ch.isAt(3, hdr.hash(&hs[3])));
+    try std.testing.expect(!try ch.isAt(3, hdr.hash(&hs[2])));
+    try std.testing.expect(!try ch.isAt(9, hdr.hash(&hs[3])));
+    // Held already at its heights: known.
+    const k = try ch.add(&.{ &hs[2], &hs[3] }, 2);
+    try std.testing.expectEqual(@as(u32, 2), k.known);
+    try std.testing.expectEqual(@as(u32, 0), k.added);
+    // The right header at the wrong height, a height past the tip + 1, the genesis named above 0: Unconnected.
+    try std.testing.expectError(error.Unconnected, ch.add(&.{&hs[3]}, 2));
+    try std.testing.expectError(error.Unconnected, ch.add(&.{&hs[3]}, 6));
+    try std.testing.expectError(error.Unconnected, ch.add(&.{&hs[0]}, 1));
+    // A broken link inside the run.
+    try std.testing.expectError(error.BadLink, ch.add(&.{ &hs[3], &hs[3] }, 3));
 
-    // Read back from the saved record; the tip stream continues past the image's tip.
-    var st3 = try State.load(a, s, loaded, .regtest);
-    try std.testing.expectEqual(@as(?u32, @intCast(hs.len - 1)), try st3.chain().tip());
-    try std.testing.expectEqualSlices(u8, &hs[2016], &(try st3.chain().at(2016)).?.raw);
-    try std.testing.expectEqual(@as(?u32, 4000), try st3.chain().heightOf(hdr.hash(&hs[4000])));
-    const next = mine(hdr.hash(&hs[hs.len - 1]), .{0xee} ** 32, 1_800_000_000);
-    const r = try st3.addHeaders(&.{&next});
-    try std.testing.expectEqual(@as(u32, 1), r.added);
-    try std.testing.expectEqual(@as(u32, @intCast(hs.len)), r.tip);
-
-    // Loaded once only: a state with headers is refused.
-    try std.testing.expectError(error.NotEmpty, img.load(&st3, &w.root));
+    // A heavier branch from 3 (three headers over our two): `check` says so and writes nothing; `add` takes it.
+    const b3 = mine(hdr.hash(&hs[2]), .{0xb3} ** 32, 1_800_000_003);
+    const b4 = mine(hdr.hash(&b3), .{0xb4} ** 32, 1_800_000_004);
+    const b5 = mine(hdr.hash(&b4), .{0xb5} ** 32, 1_800_000_005);
+    const before = try st.save();
+    const plan = try ch.check(&.{ &b3, &b4, &b5 }, 3);
+    try std.testing.expectEqual(@as(u32, 3), plan.start);
+    try std.testing.expectEqual(@as(u32, 3), plan.take);
+    try std.testing.expectEqual(@as(?u32, 4), try ch.tip());
+    try std.testing.expectEqualStrings(before, try st.save());
+    const r = try ch.add(&.{ &b3, &b4, &b5 }, 3);
+    try std.testing.expectEqual(@as(u32, 3), r.added);
+    try std.testing.expectEqual(@as(u32, 2), r.replaced);
+    try std.testing.expectEqual(@as(u32, 5), r.tip);
+    try std.testing.expect(try ch.isAt(3, hdr.hash(&b3)));
+    // Our old branch back from 3, now lighter (two headers against three): ignored, nothing changed.
+    const lighter = try ch.add(&.{ &hs[3], &hs[4] }, 3);
+    try std.testing.expectEqual(@as(u32, 2), lighter.ignored);
+    try std.testing.expectEqual(@as(u32, 0), lighter.added);
+    try std.testing.expectEqual(@as(?u32, 5), try ch.tip());
+    try std.testing.expect(try ch.isAt(4, hdr.hash(&b4)));
 }
 
-test "image: no chain in the tree is null; another network, a broken link, a bad target, a wrong tip refused" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = lib.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    const s = ms.store();
-    const img = lib.image;
-    const hs = try regtestChain(a, 40);
-
-    // A tree with no `chain`: nothing loaded, the state untouched.
-    const empty = img.gitCid("tree 0\x00");
-    try s.putBlock(&empty, "tree 0\x00");
-    var st = try State.load(a, s, null, .regtest);
-    try std.testing.expect((try img.load(&st, &empty)) == null);
-    try std.testing.expect((try st.chain().tip()) == null);
-
-    // A regtest chain into a mainnet state.
-    const w = try img.write(a, s, hs);
-    var main_st = try State.load(a, s, null, .main);
-    try std.testing.expectError(error.WrongNetwork, img.load(&main_st, &w.root));
-
-    // Two headers swapped: the link breaks.
-    const swapped = try a.dupe([80]u8, hs);
-    std.mem.swap([80]u8, &swapped[10], &swapped[11]);
-    var st1 = try State.load(a, s, null, .regtest);
-    try std.testing.expectError(error.BadLink, img.load(&st1, &(try img.write(a, s, swapped)).root));
-
-    // The last header's bits unusable.
-    const bad = try a.dupe([80]u8, hs);
-    std.mem.writeInt(u32, bad[39][72..76], 0, .little);
-    var st2 = try State.load(a, s, null, .regtest);
-    try std.testing.expectError(error.BadTarget, img.load(&st2, &(try img.write(a, s, bad)).root));
-
-    // A tip that is not the last header: the chain part of one tree, the tip of another.
-    const short = try img.write(a, s, hs[0..39]);
-    var es: std.ArrayList(u8) = .empty;
-    const chain_obj = try s.get(a, &w.chain);
-    const short_obj = try s.get(a, &short.chain);
-    // Rebuild `chain` from w's headers tree and short's tip.
-    const nul_w = std.mem.indexOfScalar(u8, chain_obj, 0).?;
-    const nul_s = std.mem.indexOfScalar(u8, short_obj, 0).?;
-    const body_w = chain_obj[nul_w + 1 ..];
-    const body_s = short_obj[nul_s + 1 ..];
-    const headers_entry_len = "40000 headers\x00".len + 20;
-    try es.appendSlice(a, body_w[0..headers_entry_len]);
-    try es.appendSlice(a, body_s[headers_entry_len..]);
-    const mixed = try std.fmt.allocPrint(a, "tree {d}\x00{s}", .{ es.items.len, es.items });
-    const mixed_cid = img.gitCid(mixed);
-    try s.putBlock(&mixed_cid, mixed);
-    const root_body = try std.fmt.allocPrint(a, "40000 chain\x00{s}", .{mixed_cid[4..24]});
-    const root = try std.fmt.allocPrint(a, "tree {d}\x00{s}", .{ root_body.len, root_body });
-    const root_cid = img.gitCid(root);
-    try s.putBlock(&root_cid, root);
-    var st3 = try State.load(a, s, null, .regtest);
-    try std.testing.expectError(error.BadImage, img.load(&st3, &root_cid));
-
-    // The tip text.
-    const t = try img.parseTip(a, try img.tipText(a, .{ .height = 7, .hash = hdr.hash(&hs[7]) }));
-    try std.testing.expectEqual(@as(u32, 7), t.height);
-    try std.testing.expectEqualSlices(u8, &hdr.hash(&hs[7]), &t.hash);
-    var nb: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("00004032", img.blockName(&nb, 4032));
-}
-
-// ------------------------------------------------------------ the host chain (shruggr/skein#156)
-
-/// The host chain after a run of headers: its record's CID.
-fn hostAdd(a: std.mem.Allocator, s: lib.store.Store, record: ?[]const u8, raws: []const []const u8) ![]const u8 {
-    var h = try lib.host.Host.open(a, s, record, .regtest);
-    _ = try h.add(raws);
-    return (try h.save()).?;
-}
-
-test "host chain: add, save, read back; an image imported into an empty host chain is the same record as the run; a second import refused" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = lib.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    const s = ms.store();
-    const hs = try regtestChain(a, 2 * lib.image.per_block + 9);
-    const runs = try a.alloc([]const u8, hs.len - 1);
-    for (hs[1..], runs) |*h, *r| r.* = h;
-
-    // Empty: no record.
-    var empty = try lib.host.Host.open(a, s, null, .regtest);
-    try std.testing.expect((try empty.save()) == null);
-
-    const added = try hostAdd(a, s, null, runs);
-    const r = try lib.host.read(a, s, added);
-    try std.testing.expectEqual(lib.chain.Network.regtest, r.network);
-    try std.testing.expectEqual(@as(u32, @intCast(hs.len - 1)), r.tip.?.height);
-    try std.testing.expectEqualSlices(u8, &hdr.hash(&hs[hs.len - 1]), &r.tip.?.hash);
-
-    // The same chain from an image tree: the same record.
-    const w = try lib.image.write(a, s, hs);
-    var h2 = try lib.host.Host.open(a, s, null, .regtest);
-    const got = (try h2.import(&w.root)).?;
-    try std.testing.expectEqual(@as(u32, @intCast(hs.len)), got.headers);
-    try std.testing.expectEqualStrings(added, (try h2.save()).?);
-    try std.testing.expectError(error.NotEmpty, h2.import(&w.root));
-
-    // Another network's record refused; the tracker continues from a saved record.
-    try std.testing.expectError(error.NetworkMismatch, lib.host.Host.open(a, s, added, .main));
-    const next = mine(hdr.hash(&hs[hs.len - 1]), .{0xee} ** 32, 1_800_000_000);
-    const grown = try hostAdd(a, s, added, &.{&next});
-    try std.testing.expectEqual(@as(u32, @intCast(hs.len)), (try lib.host.read(a, s, grown)).tip.?.height);
-}
-
-test "pointAt: a state names the host chain's roots — the same state as adding the headers; a heavier branch reverts the proofs above the fork" {
+test "step 3: addHeaders over a state — the same state whether a run comes at once or by `from`; a heavier branch from the fork reverts the proofs above it; the opener" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -866,51 +778,37 @@ test "pointAt: a state names the host chain's roots — the same state as adding
     defer ms.deinit();
     const s = ms.store();
 
-    // Block 1 holds the funding; the host chain is at 1.
+    // Block 1 holds the funding.
     const fund = try funding(a, 1);
     const h1 = mine(hdr.hash(&lib.chain.Network.regtest.genesis()), fund.txid, 1_700_000_600);
-    const host1 = try hostAdd(a, s, null, &.{&h1});
-
-    // A new state pointed at it: fork 0 (empty), nothing replaced; its maps are the host's.
     var st = try State.load(a, s, null, .regtest);
-    const p1 = try st.pointAt(host1);
-    try std.testing.expectEqual(@as(u32, 1), p1.height);
-    try std.testing.expectEqual(@as(u32, 0), p1.fork);
-    try std.testing.expect(!p1.replaced);
-    const r1 = try lib.host.read(a, s, host1);
-    try std.testing.expectEqualSlices(u8, r1.headers.?, st.map("headers").root.?);
-    // The same as a state that added the header itself.
+    const r1 = try st.addHeaders(&.{&h1}, 1);
+    try std.testing.expectEqual(@as(u32, 1), r1.tip);
     var copy = try State.load(a, s, null, .regtest);
-    _ = try copy.addHeaders(&.{&h1});
+    _ = try copy.addHeaders(&.{&h1}, null);
     try std.testing.expectEqualStrings(try copy.save(), try st.save());
 
-    // The child, unproven; mined at 2 on the host chain; its proof applies.
+    // The child, unproven; mined at 2; its proof applies.
     const child = try spend(a, &fund.tx, 0, 9_000);
     _ = try st.ingest(try beefOf(a, &.{.{ fund, 1 }}, &.{child}));
     const h2 = mine(hdr.hash(&h1), child.txid, 1_700_001_200);
-    const host2 = try hostAdd(a, s, host1, &.{&h2});
-    const p2 = try st.pointAt(host2);
-    try std.testing.expectEqual(@as(u32, 2), p2.height);
-    try std.testing.expectEqual(@as(u32, 1), p2.fork);
+    try std.testing.expectEqual(@as(u32, 2), (try st.addHeaders(&.{&h2}, 2)).tip);
     try std.testing.expectEqual(State.Outcome.proven, try st.applyStatus(child.txid, "MINED", try soloPath(a, 2, child.txid)));
     try st.settleProven(child.txid);
     const proven = try st.save();
 
-    // The same host record again: nothing changes.
+    // The same run again: known, nothing changes.
     var again = try State.load(a, s, proven, .regtest);
-    const p2b = try again.pointAt(host2);
-    try std.testing.expectEqual(@as(u32, 2), p2b.fork);
+    try std.testing.expectEqual(@as(u32, 1), (try again.addHeaders(&.{&h2}, 2)).known);
     try std.testing.expectEqualStrings(proven, try again.save());
 
-    // A heavier branch from 1 replacing 2: unproven again, its broadcast registered again.
+    // A heavier branch from 2 replacing 2: unproven again, its broadcast registered again.
     const alt2 = mine(hdr.hash(&h1), .{3} ** 32, 1_700_001_201);
     const alt3 = mine(hdr.hash(&alt2), .{4} ** 32, 1_700_001_202);
-    const host3 = try hostAdd(a, s, host2, &.{ &alt2, &alt3 });
     var st2 = try State.load(a, s, proven, .regtest);
-    const p3 = try st2.pointAt(host3);
-    try std.testing.expectEqual(@as(u32, 3), p3.height);
-    try std.testing.expectEqual(@as(u32, 1), p3.fork);
-    try std.testing.expect(p3.replaced);
+    const r3 = try st2.addHeaders(&.{ &alt2, &alt3 }, 2);
+    try std.testing.expectEqual(@as(u32, 3), r3.tip);
+    try std.testing.expectEqual(@as(u32, 1), r3.replaced);
     try std.testing.expectEqual(lib.state.Status.unproven, try st2.status(child.txid));
     try std.testing.expectEqual(@as(usize, 1), st2.blocks.items.len);
     try std.testing.expect(!st2.blocks.items[0].active);
@@ -928,9 +826,9 @@ test "pointAt: a state names the host chain's roots — the same state as adding
     try std.testing.expectEqual(lib.chain.Network.@"test", none.network);
     try std.testing.expect((try none.chain().tip()) == null);
 
-    // Another network's host record refused.
+    // Another network's header: no parent of ours (the main genesis is not regtest's).
     var main_st = try State.load(a, s, null, .main);
-    try std.testing.expectError(error.NetworkMismatch, main_st.pointAt(host3));
+    try std.testing.expectError(error.Unconnected, main_st.addHeaders(&.{&h1}, null));
 }
 
 // ------------------------------------------------------------ 0.21.0: a saved path links every transaction it covers
@@ -968,7 +866,7 @@ fn pairWorld(a: std.mem.Allocator, s: lib.store.Store) !Pair {
     const x = try spend(a, &p.tx, 0, 8_000);
     const c = try spend(a, &x.tx, 0, 7_000);
     const h2 = mine(hdr.hash(&w.h1), pairRoot(p.txid, x.txid), 1_700_001_200);
-    _ = try w.st.addHeaders(&.{&h2});
+    _ = try w.st.addHeaders(&.{&h2}, null);
     return .{ .w = w, .p = p, .x = x, .c = c, .h2 = h2 };
 }
 
@@ -1104,7 +1002,7 @@ test "0.21.0 reorg: the block leaves — P and X both unproven, both reverted; p
     var st2 = try State.load(a, ms.store(), s1, .regtest);
     const alt2 = mine(hdr.hash(&z.w.h1), .{3} ** 32, 1_700_001_201);
     const alt3 = mine(hdr.hash(&alt2), .{4} ** 32, 1_700_001_202);
-    _ = try st2.addHeaders(&.{ &alt2, &alt3 });
+    _ = try st2.addHeaders(&.{ &alt2, &alt3 }, 2);
     try std.testing.expectEqual(lib.state.Status.unproven, try st2.status(z.p.txid));
     try std.testing.expectEqual(lib.state.Status.unproven, try st2.status(z.x.txid));
     try std.testing.expectEqual(@as(usize, 1), st2.blocks.items.len); // the one block both were mined in
@@ -1116,7 +1014,7 @@ test "0.21.0 reorg: the block leaves — P and X both unproven, both reverted; p
     // Both mined again at 4: one path, both linked again, at the new block.
     var st3 = try State.load(a, ms.store(), s2, .regtest);
     const alt4 = mine(hdr.hash(&alt3), pairRoot(z.p.txid, z.x.txid), 1_700_001_203);
-    _ = try st3.addHeaders(&.{&alt4});
+    _ = try st3.addHeaders(&.{&alt4}, null);
     _ = try st3.applyStatus(z.p.txid, "MINED", try pairBytes(a, 4, z.p.txid, z.x.txid, true, false));
     try std.testing.expect(linkedHas(&st3, z.p.txid) and linkedHas(&st3, z.x.txid));
     try std.testing.expectEqual(lib.state.Status.proven, try st3.status(z.x.txid));
@@ -1145,7 +1043,7 @@ test "0.21.0 negatives: a path whose root is not the header's links nothing; a d
     const tc = z.p.txid;
     const ab = pairRoot(ta, tb);
     const root = pairRoot(ab, pairRoot(tc, tc));
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), root, 1_700_001_300)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), root, 1_700_001_300)}, null);
     var bytes: std.ArrayList(u8) = .empty;
     try bytes.appendSlice(a, &.{ 0xfd, 2, 0, 0x02, 0x02, 0x02, 0x02 });
     try bytes.appendSlice(a, &tc);
@@ -1213,7 +1111,7 @@ test "0.21.0 parents: P rejected, its child X unmined — revived when P's rejec
     _ = try w.st.applyStatus(p.txid, "REJECTED", null);
     _ = try w.st.reexamine(x.txid);
     try std.testing.expectEqual(lib.state.Status.rejected, try w.st.status(x.txid));
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), p.txid, 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), p.txid, 1_700_001_200)}, null);
     _ = try w.st.applyStatus(p.txid, "MINED", try soloPath(a, 2, p.txid));
     try std.testing.expectEqual(lib.state.Reexamined.revived, try w.st.reexamine(x.txid));
     try std.testing.expectEqual(lib.state.Status.unproven, try w.st.status(x.txid));
@@ -1230,7 +1128,7 @@ test "0.21.0 a rejection is refused while a descendant is proven (a proven child
     const x = try spend(a, &p.tx, 0, 8_000);
     _ = try w.st.ingest(try beefOf(a, &.{.{ w.fund, 1 }}, &.{ p, x }));
     // X proven in a block of its own; P (its parent) has no proof here.
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), x.txid, 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), x.txid, 1_700_001_200)}, null);
     _ = try w.st.applyStatus(x.txid, "MINED", try soloPath(a, 2, x.txid));
     try std.testing.expectEqual(lib.state.Status.proven, try w.st.status(x.txid));
     try std.testing.expectEqual(State.Outcome.pending, try w.st.applyStatus(p.txid, "REJECTED", null));
@@ -1249,14 +1147,14 @@ test "0.21.0 a proof always overrides rejected: proven after a rejection, then r
     const t = try spend(a, &w.fund.tx, 0, 9_000);
     _ = try w.st.ingest(try beefOf(a, &.{.{ w.fund, 1 }}, &.{t}));
     _ = try w.st.applyStatus(t.txid, "REJECTED", null);
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), t.txid, 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), t.txid, 1_700_001_200)}, null);
     _ = try w.st.applyStatus(t.txid, "MINED", try soloPath(a, 2, t.txid));
     try std.testing.expectEqual(lib.state.Status.proven, try w.st.status(t.txid));
     try std.testing.expect(!(try w.st.map("rejected").has(&t.txid)));
     try std.testing.expectEqualStrings("REJECTED", (try w.st.rejectionOf(t.txid)).?.reason); // the record kept, read for its reason
     const alt2 = mine(hdr.hash(&w.h1), .{3} ** 32, 1_700_001_201);
     const alt3 = mine(hdr.hash(&alt2), .{4} ** 32, 1_700_001_202);
-    _ = try w.st.addHeaders(&.{ &alt2, &alt3 });
+    _ = try w.st.addHeaders(&.{ &alt2, &alt3 }, 2);
     try std.testing.expectEqual(lib.state.Status.unproven, try w.st.status(t.txid));
     _ = try w.st.applyStatus(t.txid, "REJECTED", null);
     try std.testing.expectEqual(lib.state.Status.rejected, try w.st.status(t.txid));
@@ -1275,7 +1173,7 @@ test "0.21.0 a proof before its header for a rejected transaction (no broadcast 
     try std.testing.expect((try w.st.broadcastRecord(t.txid)) == null);
     try std.testing.expectEqual(State.Outcome.rejected, try w.st.applyStatus(t.txid, "MINED", try soloPath(a, 2, t.txid)));
     try std.testing.expect(try w.st.map("parked").has(&t.txid));
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), t.txid, 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), t.txid, 1_700_001_200)}, null);
     try std.testing.expectEqual(lib.state.Status.proven, try w.st.status(t.txid));
     try std.testing.expect(!(try w.st.map("parked").has(&t.txid)));
 }
@@ -1310,7 +1208,7 @@ test "0.21.0 a compound path for a proven subject links its other leaves (a four
     const l: [4][32]u8 = .{ p.txid, .{0x21} ** 32, .{0x22} ** 32, .{0x23} ** 32 };
     const n0 = lib.store.dblSha256(&(l[0] ++ l[1]));
     const n1 = lib.store.dblSha256(&(l[2] ++ l[3]));
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), lib.store.dblSha256(&(n0 ++ n1)), 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), lib.store.dblSha256(&(n0 ++ n1)), 1_700_001_200)}, null);
     _ = try w.st.ingest(try beefOf(a, &.{.{ w.fund, 1 }}, &.{p}));
     const k0 = w.st.linked.items.len; // the funding
     _ = try w.st.applyStatus(p.txid, "MINED", try path4(a, 2, l, 0)); // P and its sibling 1
@@ -1342,7 +1240,7 @@ test "0.21.0 a leaf with no sibling path is not linked; an inconsistent node ref
     const l: [4][32]u8 = .{ .{0x31} ** 32, .{0x32} ** 32, .{0x33} ** 32, .{0x34} ** 32 };
     const n0 = lib.store.dblSha256(&(l[0] ++ l[1]));
     const n1 = lib.store.dblSha256(&(l[2] ++ l[3]));
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), lib.store.dblSha256(&(n0 ++ n1)), 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), lib.store.dblSha256(&(n0 ++ n1)), 1_700_001_200)}, null);
     const PE = std.meta.Elem(std.meta.Elem(@FieldType(bsvz.spv.MerklePath, "path")));
     // Leaf 2 with its sibling 3 and n0 above; leaf 0 given alone (no sibling 1): 0 is not reached.
     var levels = try a.alloc([]PE, 2);
@@ -1353,7 +1251,7 @@ test "0.21.0 a leaf with no sibling path is not linked; an inconsistent node ref
     try std.testing.expect(!linkedHas(&w.st, l[0]));
     // A node given that conflicts with the one its children make: refused, nothing linked.
     var st2 = try State.load(a, ms.store(), null, .regtest);
-    _ = try st2.addHeaders(&.{ &w.h1, &mine(hdr.hash(&w.h1), lib.store.dblSha256(&(n0 ++ n1)), 1_700_001_200) });
+    _ = try st2.addHeaders(&.{ &w.h1, &mine(hdr.hash(&w.h1), lib.store.dblSha256(&(n0 ++ n1)), 1_700_001_200) }, null);
     levels = try a.alloc([]PE, 2);
     levels[0] = try a.dupe(PE, &.{ .{ .offset = 0, .hash = .{ .bytes = l[0] }, .txid = true }, .{ .offset = 1, .hash = .{ .bytes = l[1] } }, .{ .offset = 2, .hash = .{ .bytes = l[2] } }, .{ .offset = 3, .hash = .{ .bytes = l[3] } } });
     levels[1] = try a.dupe(PE, &.{.{ .offset = 1, .hash = .{ .bytes = .{9} ** 32 } }});
@@ -1374,7 +1272,7 @@ test "0.21.0 an unheld X linked in block A; A reorged out; X arrives — pending
     // A heavier branch without block 2: the block listed; X unheld is skipped by its step.
     const alt2 = mine(hdr.hash(&z.w.h1), .{3} ** 32, 1_700_001_201);
     const alt3 = mine(hdr.hash(&alt2), .{4} ** 32, 1_700_001_202);
-    _ = try z.w.st.addHeaders(&.{ &alt2, &alt3 });
+    _ = try z.w.st.addHeaders(&.{ &alt2, &alt3 }, 2);
     try std.testing.expectEqual(@as(usize, 1), z.w.st.blocks.items.len);
     const moved = try z.w.st.blockChanged(z.w.st.blocks.items[0].hash, 2);
     try std.testing.expectEqual(@as(usize, 1), moved.len); // P only
@@ -1386,7 +1284,7 @@ test "0.21.0 an unheld X linked in block A; A reorged out; X arrives — pending
     try std.testing.expectEqual(@as(usize, 1), g.registered.len);
     // Mined again in block 4 (P and X): X linked again, at the new block.
     const alt4 = mine(hdr.hash(&alt3), pairRoot(z.p.txid, z.x.txid), 1_700_001_203);
-    _ = try st2.addHeaders(&.{&alt4});
+    _ = try st2.addHeaders(&.{&alt4}, null);
     _ = try st2.applyStatus(z.p.txid, "MINED", try pairBytes(a, 4, z.p.txid, z.x.txid, true, false));
     try std.testing.expect(linkedHas(&st2, z.x.txid));
     try std.testing.expectEqual(lib.state.Status.proven, try st2.status(z.x.txid));
@@ -1403,30 +1301,27 @@ test "0.21.0 reorg out and back: the block leaves (listed inactive), comes back 
     const h1 = mine(hdr.hash(&lib.chain.Network.regtest.genesis()), fund.txid, 1_700_000_600);
     const child = try spend(a, &fund.tx, 0, 9_000);
     const h2 = mine(hdr.hash(&h1), child.txid, 1_700_001_200);
-    const host2 = try hostAdd(a, s, null, &.{ &h1, &h2 });
     var st = try State.load(a, s, null, .regtest);
-    _ = try st.pointAt(host2);
-    try std.testing.expectEqual(@as(usize, 0), st.blocks.items.len); // the first pointing changes nothing linked
+    _ = try st.addHeaders(&.{ &h1, &h2 }, null);
+    try std.testing.expectEqual(@as(usize, 0), st.blocks.items.len); // the first run changes nothing linked
     _ = try st.ingest(try beefOf(a, &.{ .{ fund, 1 }, .{ child, 2 } }, &.{}));
     const s1 = try st.save();
-    // Out: a heavier branch from 1.
+    // Out: a heavier branch from 2 (its parent h1, ours at 1).
     const alt2 = mine(hdr.hash(&h1), .{3} ** 32, 1_700_001_201);
     const alt3 = mine(hdr.hash(&alt2), .{4} ** 32, 1_700_001_202);
-    const hostB = try hostAdd(a, s, null, &.{ &h1, &alt2, &alt3 });
     var st2 = try State.load(a, s, s1, .regtest);
-    _ = try st2.pointAt(hostB);
+    _ = try st2.addHeaders(&.{ &alt2, &alt3 }, 2);
     try std.testing.expectEqual(@as(usize, 1), st2.blocks.items.len);
     try std.testing.expect(!st2.blocks.items[0].active);
     const out = try st2.blockChanged(st2.blocks.items[0].hash, st2.blocks.items[0].height);
     try std.testing.expect(!out[0].proven);
     try std.testing.expect((try st2.broadcastRecord(child.txid)) != null);
     const s2 = try st2.save();
-    // Back: the first branch, heavier again.
+    // Back: the first branch from 2, heavier again.
     const h3 = mine(hdr.hash(&h2), .{5} ** 32, 1_700_001_203);
     const h4 = mine(hdr.hash(&h3), .{6} ** 32, 1_700_001_204);
-    const hostA = try hostAdd(a, s, null, &.{ &h1, &h2, &h3, &h4 });
     var st3 = try State.load(a, s, s2, .regtest);
-    _ = try st3.pointAt(hostA);
+    _ = try st3.addHeaders(&.{ &h2, &h3, &h4 }, 2);
     try std.testing.expectEqual(@as(usize, 1), st3.blocks.items.len);
     try std.testing.expect(st3.blocks.items[0].active);
     const back = try st3.blockChanged(st3.blocks.items[0].hash, st3.blocks.items[0].height);
@@ -1451,7 +1346,7 @@ test "0.21.0 one height row per linkage: P, X in B2; reorg out; B4 = {P, C}; a s
     // First reorg: B2 out.
     const alt2 = mine(hdr.hash(&z.w.h1), .{3} ** 32, 1_700_001_201);
     const alt3 = mine(hdr.hash(&alt2), .{4} ** 32, 1_700_001_202);
-    _ = try z.w.st.addHeaders(&.{ &alt2, &alt3 });
+    _ = try z.w.st.addHeaders(&.{ &alt2, &alt3 }, 2);
     try std.testing.expectEqual(@as(usize, 1), z.w.st.blocks.items.len);
     for (try z.w.st.blockChanged(z.w.st.blocks.items[0].hash, 2)) |_| {}
     const s1 = try z.w.st.save();
@@ -1459,7 +1354,7 @@ test "0.21.0 one height row per linkage: P, X in B2; reorg out; B4 = {P, C}; a s
     var st2 = try State.load(a, ms.store(), s1, .regtest);
     _ = try st2.ingest(try beefWith(a, z.c.txid, &.{}, &.{ .{ .txid = z.x.txid, .format = .txid_only }, .{ .txid = z.c.txid, .format = .raw, .raw = z.c.raw, .tx = z.c.tx } }));
     const b4 = mine(hdr.hash(&alt3), pairRoot(z.p.txid, z.c.txid), 1_700_001_203);
-    _ = try st2.addHeaders(&.{&b4});
+    _ = try st2.addHeaders(&.{&b4}, null);
     _ = try st2.applyStatus(z.p.txid, "MINED", try pairBytes(a, 4, z.p.txid, z.c.txid, true, false));
     try std.testing.expect(!(try st2.map("proofHeights").has(&(lib.store.be32(2) ++ z.p.txid)))); // the stale row gone
     try std.testing.expect(try st2.map("proofHeights").has(&(lib.store.be32(4) ++ z.p.txid)));
@@ -1475,7 +1370,7 @@ test "0.21.0 one height row per linkage: P, X in B2; reorg out; B4 = {P, C}; a s
         r.* = mine(prev, .{@as(u8, @intCast(0x50 + i))} ** 32, 1_700_002_000 + @as(u32, @intCast(i)));
         prev = hdr.hash(r);
     }
-    _ = try st3.addHeaders(&.{ &run[0], &run[1], &run[2], &run[3] });
+    _ = try st3.addHeaders(&.{ &run[0], &run[1], &run[2], &run[3] }, 2);
     try std.testing.expectEqual(@as(usize, 1), st3.blocks.items.len);
     try std.testing.expectEqualSlices(u8, &hdr.hash(&b4), &st3.blocks.items[0].hash);
     try std.testing.expectEqual(@as(u32, 4), st3.blocks.items[0].height);
@@ -1501,10 +1396,10 @@ test "0.21.0 parked: a path at a future height whose root is not the block's —
     // The chain reaches 3 with another block (an orphaned block's path, or a bogus root): dropped.
     const h2 = mine(hdr.hash(&w.h1), .{7} ** 32, 1_700_001_200);
     const h3 = mine(hdr.hash(&h2), .{8} ** 32, 1_700_001_201);
-    _ = try w.st.addHeaders(&.{ &h2, &h3 });
+    _ = try w.st.addHeaders(&.{ &h2, &h3 }, null);
     try std.testing.expect(!(try w.st.map("parked").has(&t.txid)));
     try std.testing.expectEqual(lib.state.Status.unproven, try w.st.status(t.txid));
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&h3), .{9} ** 32, 1_700_001_202)}); // not wedged
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&h3), .{9} ** 32, 1_700_001_202)}, null); // not wedged
     // A malformed path (its leaf not under its root: two leaves, the subject absent): BadProof at once.
     try std.testing.expectError(error.BadProof, w.st.applyStatus(t.txid, "MINED", try (try pairPath(a, 9, .{1} ** 32, .{2} ** 32, true, false)).bytes(a)));
     try std.testing.expect(!(try w.st.map("parked").has(&t.txid)));
@@ -1519,7 +1414,7 @@ test "0.21.0 a proof landing between a reorg and its block step: T re-linked in 
     var w = try world(a, ms.store(), 1);
     const t = try spend(a, &w.fund.tx, 0, 9_000);
     _ = try w.st.ingest(try beefOf(a, &.{.{ w.fund, 1 }}, &.{t}));
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), t.txid, 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), t.txid, 1_700_001_200)}, null);
     _ = try w.st.applyStatus(t.txid, "MINED", try soloPath(a, 2, t.txid));
     try w.st.settleProven(t.txid);
     const s1 = try w.st.save();
@@ -1528,7 +1423,7 @@ test "0.21.0 a proof landing between a reorg and its block step: T re-linked in 
     var st2 = try State.load(a, ms.store(), s1, .regtest);
     const alt2 = mine(hdr.hash(&w.h1), .{3} ** 32, 1_700_001_201);
     const alt3 = mine(hdr.hash(&alt2), t.txid, 1_700_001_202);
-    _ = try st2.addHeaders(&.{ &alt2, &alt3 });
+    _ = try st2.addHeaders(&.{ &alt2, &alt3 }, 2);
     const a_block = st2.blocks.items[0];
     _ = try st2.applyStatus(t.txid, "MINED", try soloPath(a, 3, t.txid));
     try std.testing.expectEqual(lib.state.Status.proven, try st2.status(t.txid));
@@ -1551,7 +1446,7 @@ test "0.21.0 a parent rejected earlier whose child is proven later: the rejectio
     _ = try w.st.applyStatus(p.txid, "REJECTED", null);
     try std.testing.expectEqual(lib.state.Status.rejected, try w.st.status(p.txid));
     // X proven (alone in block 2): its parent is mined in fact; we hold no path for P.
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), x.txid, 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), x.txid, 1_700_001_200)}, null);
     _ = try w.st.applyStatus(x.txid, "MINED", try soloPath(a, 2, x.txid));
     try std.testing.expectEqual(lib.state.Reexamined.revived, try w.st.reexamine(p.txid)); // X's fact steps P (`children`)
     try std.testing.expectEqual(lib.state.Status.unproven, try w.st.status(p.txid));
@@ -1861,7 +1756,7 @@ test "skein next: checkProof — ok for a held transaction under our header; an 
     try std.testing.expectError(error.BadProof, w.st.checkProof(child.txid, &.{ 1, 2, 3 }));
     // The header at 1 holds the funding alone: a solo path for the child at 1 gives another root.
     try std.testing.expectError(error.RootMismatch, w.st.checkProof(child.txid, try soloPath(a, 1, child.txid)));
-    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), child.txid, 1_700_001_200)});
+    _ = try w.st.addHeaders(&.{&mine(hdr.hash(&w.h1), child.txid, 1_700_001_200)}, null);
     try w.st.checkProof(child.txid, try soloPath(a, 2, child.txid));
     try std.testing.expectEqual(lib.state.Status.unproven, try w.st.status(child.txid)); // nothing put
     try std.testing.expect(!std.mem.eql(u8, before, try w.st.save())); // only the header moved it
@@ -1950,8 +1845,8 @@ test "skein next watchers: a state that never watches saves as before the map ex
     const a = arena_state.allocator();
     var ms = lib.store.MemStore.init(std.testing.allocator);
     defer ms.deinit();
-    // The record as `save` wrote it before `watchTx`: the ten maps, each named, null when empty.
-    const old_names = [_][]const u8{ "headers", "heights", "txs", "proofs", "proofHeights", "rejected", "unproven", "spent", "broadcasts", "parked" };
+    // The record as `save` wrote it before `watchTx`: the other maps, each named, null when empty.
+    const old_names = [_][]const u8{ "headers", "txs", "proofs", "proofHeights", "rejected", "unproven", "spent", "broadcasts", "parked" };
     var es: [old_names.len]lib.cbor.Entry = undefined;
     for (old_names, &es) |n, *e| e.* = .{ .key = n, .value = .null };
     const old = try ms.store().putValue(a, .{ .map = &.{
