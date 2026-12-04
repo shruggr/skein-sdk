@@ -1781,7 +1781,15 @@ fn txidOf(n: u8) [32]u8 {
     return t;
 }
 
-test "skein next watchers: addWatchTx says whether the row is new; watches asks for one; an empty watcher id is refused" {
+fn wtx(a: std.mem.Allocator, t: [32]u8) []const u8 {
+    return lib.facts.watchedTx(a, t) catch unreachable;
+}
+
+fn wout(a: std.mem.Allocator, t: [32]u8, v: u32) []const u8 {
+    return lib.facts.watchedOutput(a, t, v) catch unreachable;
+}
+
+test "skein next watchers: addWatch says whether the row is new; watches asks for one; an empty watcher id or a bad watched name is refused" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1790,16 +1798,55 @@ test "skein next watchers: addWatchTx says whether the row is new; watches asks 
     var st = State.init(a, ms.store(), .regtest, "chain");
     const t1 = txidOf(1);
     const t2 = txidOf(2);
-    try std.testing.expect(try st.addWatchTx(t1, "ov1/overlay/chain"));
-    try std.testing.expect(!(try st.addWatchTx(t1, "ov1/overlay/chain")));
-    try std.testing.expect(try st.watches(t1, "ov1/overlay/chain"));
-    try std.testing.expect(!(try st.watches(t1, "ov2/overlay/chain")));
-    try std.testing.expect(!(try st.watches(t2, "ov1/overlay/chain")));
-    try std.testing.expectError(error.BadWatcher, st.addWatchTx(t1, ""));
-    try std.testing.expectError(error.BadWatcher, st.watches(t1, ""));
+    try std.testing.expect(try st.addWatch(wtx(a, t1), "ov1/overlay/chain"));
+    try std.testing.expect(!(try st.addWatch(wtx(a, t1), "ov1/overlay/chain")));
+    try std.testing.expect(try st.watches(wtx(a, t1), "ov1/overlay/chain"));
+    try std.testing.expect(!(try st.watches(wtx(a, t1), "ov2/overlay/chain")));
+    try std.testing.expect(!(try st.watches(wtx(a, t2), "ov1/overlay/chain")));
+    // An output is its own watched name: watching t1's output 0 is not watching t1.
+    try std.testing.expect(try st.addWatch(wout(a, t1, 0), "ov1/overlay/chain"));
+    try std.testing.expect(!(try st.addWatch(wout(a, t1, 0), "ov1/overlay/chain")));
+    try std.testing.expect(!(try st.watches(wout(a, t1, 1), "ov1/overlay/chain")));
+    try std.testing.expectError(error.BadWatcher, st.addWatch(wtx(a, t1), ""));
+    try std.testing.expectError(error.BadWatcher, st.watches(wtx(a, t1), ""));
+    try std.testing.expectError(error.BadWatched, st.addWatch("tx/00", "ov1/overlay/chain"));
+    try std.testing.expectError(error.BadWatched, st.watchersOf("block/x"));
 }
 
-test "skein next watchers: watchersOf lists a transaction's watchers in key order, nothing of a neighbouring txid" {
+test "skein next watchers: a watched name is exactly tx/<64 lower hex> or output/<64 lower hex>.<vout>" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const t = txidOf(7);
+    const hex = hdr.toHex(t);
+    switch (lib.facts.parseWatched(wtx(a, t)).?) {
+        .tx => |x| try std.testing.expectEqualSlices(u8, &t, &x),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (lib.facts.parseWatched(wout(a, t, 4294967295)).?) {
+        .output => |o| {
+            try std.testing.expectEqualSlices(u8, &t, &o.txid);
+            try std.testing.expectEqual(@as(u32, 4294967295), o.vout);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    const upper = try std.ascii.allocUpperString(a, &hex);
+    for ([_][]const u8{
+        "",                                                             "tx/",
+        try std.fmt.allocPrint(a, "tx/{s}", .{hex[0..63]}),             try std.fmt.allocPrint(a, "tx/{s}", .{upper}),
+        try std.fmt.allocPrint(a, "tx/{s}/x", .{&hex}),                 try std.fmt.allocPrint(a, "output/{s}", .{&hex}),
+        try std.fmt.allocPrint(a, "output/{s}.", .{&hex}),              try std.fmt.allocPrint(a, "output/{s}.01", .{&hex}),
+        try std.fmt.allocPrint(a, "output/{s}.4294967296", .{&hex}),    try std.fmt.allocPrint(a, "output/{s}.-1", .{&hex}),
+        try std.fmt.allocPrint(a, "block/{s}", .{&hex}),                try std.fmt.allocPrint(a, "chain/tx/{s}", .{&hex}),
+    }) |bad| try std.testing.expect(lib.facts.parseWatched(bad) == null);
+    // A fact's watched name: its name less `<app>/`, only for the two kinds.
+    try std.testing.expectEqualStrings(wtx(a, t), lib.facts.watchedOf("chain", try std.fmt.allocPrint(a, "chain/tx/{s}", .{&hex})).?);
+    try std.testing.expectEqualStrings(wout(a, t, 3), lib.facts.watchedOf("chain", try std.fmt.allocPrint(a, "chain/output/{s}.3", .{&hex})).?);
+    try std.testing.expect(lib.facts.watchedOf("chain", try std.fmt.allocPrint(a, "chain/proof/{s}/{s}", .{ &hex, &hex })) == null);
+    try std.testing.expect(lib.facts.watchedOf("chain", try std.fmt.allocPrint(a, "other/tx/{s}", .{&hex})) == null);
+}
+
+test "skein next watchers: watchersOf lists a watched name's watchers in key order, nothing of a neighbour (another txid, output 1 vs 10, the tx vs its output)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1809,20 +1856,29 @@ test "skein next watchers: watchersOf lists a transaction's watchers in key orde
     const t1 = txidOf(1);
     const t2 = txidOf(2);
     const t0 = txidOf(0);
-    _ = try st.addWatchTx(t1, "ov2/overlay/chain");
-    _ = try st.addWatchTx(t1, "ov1/overlay/chain");
-    _ = try st.addWatchTx(t1, "ov1/x/y");
-    _ = try st.addWatchTx(t2, "ov1/overlay/chain");
-    const w1 = try st.watchersOf(t1);
+    _ = try st.addWatch(wtx(a, t1), "ov2/overlay/chain");
+    _ = try st.addWatch(wtx(a, t1), "ov1/overlay/chain");
+    _ = try st.addWatch(wtx(a, t1), "ov1/x/y");
+    _ = try st.addWatch(wtx(a, t2), "ov1/overlay/chain");
+    _ = try st.addWatch(wout(a, t1, 1), "ov3/overlay/chain");
+    _ = try st.addWatch(wout(a, t1, 10), "ov4/overlay/chain");
+    const w1 = try st.watchersOf(wtx(a, t1));
     try std.testing.expectEqual(@as(usize, 3), w1.len);
     try std.testing.expectEqualStrings("ov1/overlay/chain", w1[0]);
     try std.testing.expectEqualStrings("ov1/x/y", w1[1]);
     try std.testing.expectEqualStrings("ov2/overlay/chain", w1[2]);
-    const w2 = try st.watchersOf(t2);
+    const w2 = try st.watchersOf(wtx(a, t2));
     try std.testing.expectEqual(@as(usize, 1), w2.len);
     try std.testing.expectEqualStrings("ov1/overlay/chain", w2[0]);
-    try std.testing.expectEqual(@as(usize, 0), (try st.watchersOf(t0)).len);
-    try std.testing.expectEqual(@as(usize, 0), (try st.watchersOf(txidOf(3))).len);
+    try std.testing.expectEqual(@as(usize, 0), (try st.watchersOf(wtx(a, t0))).len);
+    try std.testing.expectEqual(@as(usize, 0), (try st.watchersOf(wtx(a, txidOf(3)))).len);
+    const o1 = try st.watchersOf(wout(a, t1, 1));
+    try std.testing.expectEqual(@as(usize, 1), o1.len);
+    try std.testing.expectEqualStrings("ov3/overlay/chain", o1[0]);
+    const o10 = try st.watchersOf(wout(a, t1, 10));
+    try std.testing.expectEqual(@as(usize, 1), o10.len);
+    try std.testing.expectEqualStrings("ov4/overlay/chain", o10[0]);
+    try std.testing.expectEqual(@as(usize, 0), (try st.watchersOf(wout(a, t1, 0))).len);
 }
 
 test "skein next watchers: watcher facts read back by a later step; re-adding one emits nothing" {
@@ -1833,20 +1889,23 @@ test "skein next watchers: watcher facts read back by a later step; re-adding on
     defer ms.deinit();
     var w = try world(a, ms.store(), 1);
     const t1 = txidOf(1);
-    _ = try w.st.addWatchTx(w.fund.txid, "ov1/overlay/chain");
-    _ = try w.st.addWatchTx(t1, "ov1/overlay/chain");
-    _ = try w.st.addWatchTx(t1, "ov2/overlay/chain");
+    _ = try w.st.addWatch(wtx(a, w.fund.txid), "ov1/overlay/chain");
+    _ = try w.st.addWatch(wtx(a, t1), "ov1/overlay/chain");
+    _ = try w.st.addWatch(wtx(a, t1), "ov2/overlay/chain");
+    _ = try w.st.addWatch(wout(a, t1, 2), "ov2/overlay/chain");
     const saved = ms.factCount();
     var st = State.init(a, ms.store(), .regtest, "chain");
-    const ws = try st.watchersOf(t1);
+    const ws = try st.watchersOf(wtx(a, t1));
     try std.testing.expectEqual(@as(usize, 2), ws.len);
     try std.testing.expectEqualStrings("ov1/overlay/chain", ws[0]);
     try std.testing.expectEqualStrings("ov2/overlay/chain", ws[1]);
-    try std.testing.expect(try st.watches(w.fund.txid, "ov1/overlay/chain"));
-    try std.testing.expect(!(try st.watches(w.fund.txid, "ov2/overlay/chain")));
-    try std.testing.expect(!(try st.addWatchTx(t1, "ov2/overlay/chain")));
+    try std.testing.expect(try st.watches(wtx(a, w.fund.txid), "ov1/overlay/chain"));
+    try std.testing.expect(!(try st.watches(wtx(a, w.fund.txid), "ov2/overlay/chain")));
+    try std.testing.expect(!(try st.addWatch(wtx(a, t1), "ov2/overlay/chain")));
+    try std.testing.expect(!(try st.addWatch(wout(a, t1, 2), "ov2/overlay/chain")));
     try std.testing.expectEqual(saved, ms.factCount());
-    // The fact's name: `chain/watcher/tx/<txid>/<handle>/<callback>`.
-    const last = ms.fact_rows.items[saved - 1];
-    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "chain/watcher/tx/{s}/ov2/overlay/chain", .{&hdr.toHex(t1)}), last.name);
+    // The facts' names: `chain/watcher/tx/<txid>/<handle>/<callback>` and
+    // `chain/watcher/output/<txid>.<vout>/<handle>/<callback>`.
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "chain/watcher/tx/{s}/ov2/overlay/chain", .{&hdr.toHex(t1)}), ms.fact_rows.items[saved - 2].name);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "chain/watcher/output/{s}.2/ov2/overlay/chain", .{&hdr.toHex(t1)}), ms.fact_rows.items[saved - 1].name);
 }

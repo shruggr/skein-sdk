@@ -626,26 +626,29 @@ pub const State = struct {
 
     // ------------------------------------------------------------ watchers
 
-    /// `watcher` (`<handle>/<callback>`) watches `txid`: true when its fact is new (emitted), false
-    /// when it was there already. An empty id is `error.BadWatcher`.
-    pub fn addWatchTx(self: *State, txid: [32]u8, watcher: []const u8) !bool {
-        if (watcher.len == 0) return error.BadWatcher;
-        if (try self.watches(txid, watcher)) return false;
+    /// `watcher` (`<handle>/<callback>`) watches the fact `watched` names (plan-facts-index step 5: a
+    /// watched name, `facts.parseWatched`: `tx/<txid>` or `output/<txid>.<vout>`): true when its fact
+    /// `<app>/watcher/<watched>/<watcher>` is new (emitted), false when it was there already. An empty id
+    /// is `error.BadWatcher`; a name that is neither form `error.BadWatched`.
+    pub fn addWatch(self: *State, watched: []const u8, watcher: []const u8) !bool {
+        if (try self.watches(watched, watcher)) return false;
         try self.emitFact(.{ .map = try self.arena.dupe(cbor.Entry, &.{
-            .{ .key = "event", .value = .{ .text = try facts.watcherName(self.arena, self.app, txid, watcher) } },
+            .{ .key = "event", .value = .{ .text = try facts.watcherName(self.arena, self.app, watched, watcher) } },
         }) });
         return true;
     }
 
-    /// Whether `watcher` watches `txid`.
-    pub fn watches(self: *State, txid: [32]u8, watcher: []const u8) !bool {
+    /// Whether `watcher` watches `watched`.
+    pub fn watches(self: *State, watched: []const u8, watcher: []const u8) !bool {
         if (watcher.len == 0) return error.BadWatcher;
-        return (try self.store.latest(self.arena, try facts.watcherName(self.arena, self.app, txid, watcher))) != null;
+        if (facts.parseWatched(watched) == null) return error.BadWatched;
+        return (try self.store.latest(self.arena, try facts.watcherName(self.arena, self.app, watched, watcher))) != null;
     }
 
-    /// The watcher ids of `txid`, in bytewise order; empty when none.
-    pub fn watchersOf(self: *State, txid: [32]u8) ![]const []const u8 {
-        const pre = try facts.watcherPrefix(self.arena, self.app, txid);
+    /// The watcher ids of `watched`, in bytewise order; empty when none.
+    pub fn watchersOf(self: *State, watched: []const u8) ![]const []const u8 {
+        if (facts.parseWatched(watched) == null) return error.BadWatched;
+        const pre = try facts.watcherPrefix(self.arena, self.app, watched);
         const rows = try self.store.facts(self.arena, .{ .name = pre, .prefix = true, .latest = true });
         const out = try self.arena.alloc([]const u8, rows.len);
         for (rows, out) |r, *o| {
