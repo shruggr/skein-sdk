@@ -47,9 +47,40 @@ pub const raw = struct {
 
 /// A read of the event index (shruggr/skein 0.5.0): `query` {name | prefix, after?, limit?, latest?}
 /// → [{name, place: {s, i, thread}, cid, record}], newest last (`after` is such a place).
+///
+/// The chain slice: `source` in the query (one path segment: another instance's handle, or
+/// "chain") reads that source's facts instead → [{name, version: bytes, cid, record}] in key order
+/// (name, then version; a newer version sorts after), `after` a version. A check, a read and a
+/// kernel call may read a source; a step and a recheck are refused it. `sourceQuery` adds it.
 pub fn events(a: Allocator, query: Value) !Value {
     const q = try cbor.encode(a, query);
     return cbor.decode(a, try result(a, raw.events, .{ q.ptr, n32(q.len) }));
+}
+
+/// The chain slice: `query` (a map) with `source` set — for `events`, a read of that source's facts.
+pub fn sourceQuery(a: Allocator, source: []const u8, query: Value) !Value {
+    var m = cbor.MapBuilder.init(a);
+    if (query == .map) for (query.map) |e| if (!std.mem.eql(u8, e.key, "source")) try m.put(e.key, e.value);
+    try m.put("source", cbor.string(source));
+    return m.value();
+}
+
+/// The chain slice: a subscription's fact — `<app>/subscription/<source>/<fact>` {route} (`app` the
+/// emitting app's own name; `source` a handle or "chain"; `fact` the fact's full name; `route` the
+/// app's event row the host pings when the fact gets a newer version; null ends the subscription).
+pub fn subscriptionFact(a: Allocator, app: []const u8, source: []const u8, fact: []const u8, route: ?[]const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("event", cbor.string(try std.mem.concat(a, u8, &.{ app, "/subscription/", source, "/", fact })));
+    try m.put("route", if (route) |r| cbor.string(r) else .null);
+    return m.value();
+}
+
+/// The chain slice: state (or, `route` null, end) a subscription — emits `subscriptionFact`. When
+/// the step ends without error the host's follower pings `route` with {source, fact} on each newer
+/// version; the kernel reads the fact itself and hands the row's handler {source, name, version,
+/// cid, record}. → the fact record's CID.
+pub fn subscribe(a: Allocator, app: []const u8, source: []const u8, fact: []const u8, route: ?[]const u8) ![]u8 {
+    return emitEvent(a, try subscriptionFact(a, app, source, fact, route));
 }
 
 /// `on(name, fn)` (shruggr/skein 0.5.2; skein next: always a function): `func` — "<role>.<fn>", or
@@ -172,7 +203,8 @@ pub fn launch(a: Allocator, prog: []const u8, args: []const u8) ![]u8 {
 }
 
 // There is no `subscribe` import (skein-sdk 0.3.0, shruggr/skein#77): the route table is the
-// kernel's, changed by root's requests at a `kernel.route` row, never by a program import.
+// kernel's, changed by root's requests at a `kernel.route` row, never by a program import. (The
+// chain slice's `subscribe` above is a fact the app emits, not an import.)
 
 /// A BRC-100 wire frame to the signer → its result frame (a recorded call in a step).
 pub fn wallet(a: Allocator, frame: []const u8) ![]u8 {
@@ -466,4 +498,22 @@ test "asName: a named call's input carries `as`; a nameless one, and a step, non
     var n = cbor.MapBuilder.init(a);
     try n.put("kind", cbor.string("step"));
     try std.testing.expect(asName(n.value()) == null);
+}
+
+test "the chain slice: sourceQuery sets `source` on the events query; subscriptionFact names <app>/subscription/<source>/<fact> {route}, null ending it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var q = cbor.MapBuilder.init(a);
+    try q.put("name", cbor.string("chain/tip"));
+    try q.put("latest", .{ .bool = true });
+    try q.put("source", cbor.string("old"));
+    const sq = try sourceQuery(a, "chain", q.value());
+    try std.testing.expectEqualStrings("chain", sq.get("source").?.string);
+    try std.testing.expectEqualStrings("chain/tip", sq.get("name").?.string);
+    try std.testing.expectEqual(@as(usize, 3), sq.map.len);
+    const f = try subscriptionFact(a, "txstatus", "chain", "chain/tx/ab", "txstatus/status");
+    try std.testing.expectEqualStrings("txstatus/subscription/chain/chain/tx/ab", f.get("event").?.string);
+    try std.testing.expectEqualStrings("txstatus/status", f.get("route").?.string);
+    try std.testing.expect((try subscriptionFact(a, "x", "peer", "y/z", null)).get("route").? == .null);
 }
