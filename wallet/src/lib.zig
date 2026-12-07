@@ -12,8 +12,6 @@ pub const chain = c.chain;
 pub const spv = c.spv;
 pub const store = c.store;
 pub const merkle = c.merkle;
-/// The chain module's own state (the chain app's records), for a reader of the chain head.
-pub const chainstate = c.state;
 pub const brc29 = @import("brc29.zig");
 pub const wire = @import("wire.zig");
 /// bsvz itself, for programs built on this library.

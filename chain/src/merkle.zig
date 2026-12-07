@@ -136,8 +136,8 @@ pub fn covered(a: std.mem.Allocator, rev: Revealed, height: usize) ![]Covered {
 }
 
 /// Put the nodes (hash-checked by the store; one already held is the same
-/// block) and keep them. They contribute no edges (#42, decided 2026-09-30):
-/// a proof is read downward from the root, never up from a leaf.
+/// block) and keep them: a proof is read downward from the root, never up
+/// from a leaf.
 pub fn putNodes(s: Store, nodes: []const Node) !void {
     for (nodes) |n| {
         const c = nodeCid(n.hash);

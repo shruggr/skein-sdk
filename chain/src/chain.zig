@@ -120,8 +120,7 @@ pub const Chain = struct {
 
     pub const AddResult = struct { added: u32 = 0, replaced: u32 = 0, known: u32 = 0, ignored: u32 = 0, tip: u32 = 0 };
 
-    /// What a run comes to, nothing written (the chain app states what is taken as facts, state.zig
-    /// `addHeaders`): `res` (known, ignored: not heavier than ours),
+    /// What a run comes to, nothing written (the caller states what is taken as facts): `res` (known, ignored: not heavier than ours),
     /// and when something is taken, the height it is taken from (`start`) and how many (`take`, the
     /// last `take` of `run`). `old_tip`: our tip (0 with nothing held: no header is removed).
     pub const Plan = struct { res: AddResult, start: u32 = 0, take: u32 = 0, old_tip: u32 = 0, run: []const [hdr.size]u8 = &.{} };

@@ -277,48 +277,35 @@ test "merkle nodes: three transactions of one regtest block, proven by separate 
     for (&leaves, 0..) |*l, i| l.* = lib.store.dblSha256(&.{ 'l', @as(u8, @intCast(i)) });
     const tree = try fullTree(a, &leaves);
     const root = tree[tree.len - 1][0];
-    const chain = try regtestChain(a, 1002, &.{.{ 1002, root }});
     const picks = [_]u64{ 1, 4, 6 };
     var bumps: [3]bsvz.spv.MerklePath = undefined;
     for (&bumps, picks) |*b, i| b.* = try bumpFor(a, tree, 1002, i);
     const orders = [_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } };
     var first_nodes: ?[]const []const u8 = null;
-    var first_state: ?usize = null;
     for (orders) |ord| {
         var ms = lib.store.MemStore.init(std.testing.allocator);
         defer ms.deinit();
-        var w = lib.chainstate.State.init(a, ms.store(), .regtest, "chain");
-        _ = try w.addHeaders(try slices(a, chain), null);
-        for (ord) |k| try w.putProof(leaves[@intCast(picks[k])], bumps[k]);
-        const state = ms.factCount();
+        for (ord) |k| {
+            const rev = try lib.merkle.reveal(a, bumps[k]);
+            try std.testing.expectEqualSlices(u8, &root, &rev.root);
+            try lib.merkle.putNodes(ms.store(), rev.nodes);
+        }
         const nodes = try merkleBlocks(a, &ms);
         if (first_nodes) |f| {
             try std.testing.expectEqual(f.len, nodes.len);
             for (f, nodes) |x, y| try std.testing.expectEqualStrings(x, y);
-            try std.testing.expectEqual(first_state.?, state);
-        } else {
-            first_nodes = nodes;
-            first_state = state;
-        }
-        // Each BUMP rebuilt from the nodes: byte for byte the minimal one, and it proves the header's root.
+        } else first_nodes = nodes;
+        // Each BUMP rebuilt from the nodes by its leaf's position (#42, decided 2026-09-30): the
+        // descent from the root turns by its bits, one node read per level (the tree's depth, 3), no
+        // search — and the siblings read are the BUMP, byte for byte, proving the root.
         for (picks, bumps) |i, b| {
-            const got = (try w.proofFor(leaves[@intCast(i)])).?;
-            try std.testing.expectEqualStrings(try hexOf(a, try b.bytes(a)), try hexOf(a, try got.bytes(a)));
-            try std.testing.expectEqualSlices(u8, &root, &beef.rootFor(a, got, leaves[@intCast(i)]).?);
-        }
-        // Never proven here (skein next: the chain state's putProof links every leaf a path covers,
-        // siblings too — 0, 5 — so the uncovered leaf 2 stands for "not proven").
-        try std.testing.expect((try w.proofFor(leaves[2])) == null);
-        // The proof record holds the leaf's position (#42, decided 2026-09-30): the descent from the
-        // root turns by its bits, one node read per level (the tree's depth, 3), no search — and the
-        // siblings read are the BUMP, byte for byte.
-        for (picks, bumps) |i, b| {
-            const rec = (try w.proofOf(leaves[@intCast(i)])).?;
-            try std.testing.expectEqual(lib.merkle.Position{ .depth = 3, .offset = i }, rec.pos);
+            const pos = lib.merkle.positionIn(b, leaves[@intCast(i)]).?;
+            try std.testing.expectEqual(lib.merkle.Position{ .depth = 3, .offset = i }, pos);
             var cs = CountingStore{ .inner = ms.store() };
-            const got = (try lib.merkle.pathFor(a, cs.store(), root, 1002, leaves[@intCast(i)], rec.pos)).?;
+            const got = (try lib.merkle.pathFor(a, cs.store(), root, 1002, leaves[@intCast(i)], pos)).?;
             try std.testing.expectEqual(tree.len - 1, cs.reads);
             try std.testing.expectEqualStrings(try hexOf(a, try b.bytes(a)), try hexOf(a, try got.bytes(a)));
+            try std.testing.expectEqualSlices(u8, &root, &beef.rootFor(a, got, leaves[@intCast(i)]).?);
             // Another position is not this transaction's: the descent ends elsewhere (or at a node not held).
             try std.testing.expect((try lib.merkle.pathFor(a, ms.store(), root, 1002, leaves[@intCast(i)], .{ .depth = 3, .offset = i ^ 2 })) == null);
         }
@@ -327,18 +314,8 @@ test "merkle nodes: three transactions of one regtest block, proven by separate 
     // Levels 7 → 4 → 2 → 1: the leaf pairs of 1, 4, 6 (three nodes), both nodes above them, the root.
     try std.testing.expectEqual(@as(usize, 1 + 2 + 3), first_nodes.?.len);
 
-    // Refusals: a path whose sibling is wrong proves another root; a path that gives a node
-    // at a position with another hash than its children make is a conflicting node.
-    var ms = lib.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var w = lib.chainstate.State.init(a, ms.store(), .regtest, "chain");
-    _ = try w.addHeaders(try slices(a, chain), null);
-    var bad = try bumps[0].clone(a);
-    bad.path[1][0].hash.?.bytes[0] ^= 1;
-    // skein-sdk step 4: recorded under the root it proves, which is not the header's: not proven here.
-    try w.putProof(leaves[1], bad);
-    try std.testing.expect((try w.proofFor(leaves[1])) == null);
-    // Leaves 0 and 1 given, and their parent given too, wrongly: the same position, another hash.
+    // A path that gives a node at a position with another hash than its children make is a
+    // conflicting node: leaves 0 and 1 given, and their parent given too, wrongly.
     var conflict = try bumps[0].clone(a);
     const PE = std.meta.Elem(std.meta.Elem(@FieldType(bsvz.spv.MerklePath, "path")));
     conflict.path[1] = try a.dupe(PE, &.{ .{ .offset = 0, .hash = .{ .bytes = .{9} ** 32 } }, conflict.path[1][0] });
@@ -400,8 +377,7 @@ test "vectors: headers — fields, hash, target, work, PoW, links (go-sdk, go-ch
     }
     try std.testing.expectEqualStrings(str(v, "runWork"), &hdr.u256Hex(run_work));
 
-    // The chain from the anchor: mainnet's genesis header is the chain's constant, and the
-    // first real headers extend it (with or without the genesis at the batch's head).
+    // The chain from the anchor: mainnet's genesis header is the chain's constant.
     const glen: u32 = @intCast(int(v, "genesisRunLen"));
     var grun: std.ArrayList([]const u8) = .empty;
     var gwork: u256 = 0;
@@ -415,28 +391,6 @@ test "vectors: headers — fields, hash, target, work, PoW, links (go-sdk, go-ch
     try std.testing.expectEqualStrings(str(v, "genesisRunWork"), &hdr.u256Hex(gwork));
     const main_genesis = lib.chain.Network.main.genesis();
     try std.testing.expectEqualSlices(u8, grun.items[0], &main_genesis);
-    for ([_]bool{ false, true }) |with_genesis| {
-        var ms = lib.store.MemStore.init(std.testing.allocator);
-        defer ms.deinit();
-        var st = lib.chainstate.State.init(a, ms.store(), .main, "chain");
-        const ch = st.chain();
-        const res = try st.addHeaders(if (with_genesis) grun.items else grun.items[1..], null);
-        try std.testing.expectEqual(glen - 1, res.added);
-        try std.testing.expectEqual(@as(u32, if (with_genesis) 1 else 0), res.known);
-        try std.testing.expectEqual(glen - 1, res.tip);
-        // The header's block is its hash: a bitcoin-block CID.
-        const at5 = (try ch.at(5)).?;
-        try std.testing.expectEqualSlices(u8, grun.items[5], &at5.raw);
-        const c5 = (try ch.headerFact(5)).?.header;
-        try std.testing.expect(try ch.isAt(5, at5.hash));
-        try std.testing.expectEqualSlices(u8, &at5.hash, &lib.store.bitcoinHash(c5).?);
-        // Again from height 1: all known. The run far away does not follow our tip. Testnet's anchor is another chain.
-        try std.testing.expectEqual(glen - 1, (try st.addHeaders(grun.items[1..], 1)).known);
-        try std.testing.expectError(error.Unconnected, st.addHeaders(run.items, null));
-        var tst = lib.chainstate.State.init(a, ms.store(), .@"test", "tchain");
-        try std.testing.expectError(error.Unconnected, tst.addHeaders(grun.items[1..], null));
-        counts.header += 1;
-    }
     // Tampered copies of run[1]: each fails its check.
     for (arr(v, "tampered")) |t| {
         const c = t.object.get("case").?;
@@ -737,40 +691,6 @@ test "vectors: Rúnar AMM pool spends execute OP_2MUL — verified under Chronic
     try std.testing.expectEqual(@as(usize, 3), counts.chronicle);
 }
 
-// ---------------------------------------------------------------- regtest headers
-
-/// A regtest chain from its genesis up to `tip`, the header at each height in
-/// `roots` carrying that merkle root (the rest a filler). Heights 1..tip.
-fn regtestChain(a: std.mem.Allocator, tip: u32, roots: []const struct { u32, [32]u8 }) ![][80]u8 {
-    const out = try a.alloc([80]u8, tip);
-    var prev = hdr.hash(&lib.chain.Network.regtest.genesis());
-    for (out, 1..) |*h, height| {
-        var root: [32]u8 = .{0x5a} ** 32;
-        std.mem.writeInt(u32, root[0..4], @intCast(height), .little);
-        for (roots) |r| if (r[0] == height) {
-            root = r[1];
-        };
-        h.* = mine(prev, root, 1_700_000_000 + @as(u32, @intCast(height)) * 600);
-        prev = hdr.hash(h);
-    }
-    return out;
-}
-
-fn slices(a: std.mem.Allocator, hs: []const [80]u8) ![]const []const u8 {
-    const out = try a.alloc([]const u8, hs.len);
-    for (hs, out) |*h, *o| o.* = h;
-    return out;
-}
-
-/// Mine a header at regtest difficulty (0x207fffff): a nonce search of a few tries.
-fn mine(prev: [32]u8, merkle_root: [32]u8, time: u32) [80]u8 {
-    var h = hdr.Header{ .version = 1, .prev_hash = prev, .merkle_root = merkle_root, .time = time, .bits = 0x207fffff, .nonce = 0 };
-    while (true) : (h.nonce += 1) {
-        const raw = h.serialize();
-        if (hdr.powOk(&raw)) return raw;
-    }
-}
-
 // ---------------------------------------------------------------- a counting store
 
 /// A store that counts what is written through it (every put / putblock
@@ -780,21 +700,17 @@ const CountingStore = struct {
     puts: usize = 0,
     reads: usize = 0,
     fn store(self: *CountingStore) lib.store.Store {
-        return .{ .ptr = self, .getFn = get, .putFn = put, .putBlockFn = putBlock, .keepFn = keep, .edgesFn = edges };
+        return .{ .ptr = self, .getFn = get, .putFn = put, .putBlockFn = putBlock, .keepFn = keep };
     }
     fn get(ptr: *anyopaque, arena: std.mem.Allocator, cid: []const u8) anyerror![]const u8 {
         const self: *CountingStore = @ptrCast(@alignCast(ptr));
         self.reads += 1;
         return self.inner.get(arena, cid);
     }
-    // Keeping writes no block (the kernel's edges are its index, not the wallet's).
+    // Keeping writes no block.
     fn keep(ptr: *anyopaque, cid: []const u8) anyerror!void {
         const self: *CountingStore = @ptrCast(@alignCast(ptr));
         return self.inner.keep(cid);
-    }
-    fn edges(ptr: *anyopaque, arena: std.mem.Allocator, to: []const u8, rel: ?[]const u8) anyerror![]const lib.store.Edge {
-        const self: *CountingStore = @ptrCast(@alignCast(ptr));
-        return self.inner.edges(arena, to, rel);
     }
     fn put(ptr: *anyopaque, arena: std.mem.Allocator, bytes: []const u8) anyerror![]const u8 {
         const self: *CountingStore = @ptrCast(@alignCast(ptr));
