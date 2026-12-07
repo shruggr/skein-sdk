@@ -162,12 +162,13 @@ only heads under its own name.
 ### bsvz
 
 `chain` and `wallet` are over [bsvz](https://github.com/opldotdev/bsvz) (the
-BSV primitives), a **lazy** URL dependency fetched only when one of them is
-asked for:
+BSV primitives), a **lazy** dependency fetched only when one of them is
+asked for. Both re-export it (`chain.bsvz`, `wallet.bsvz`): a program reaches
+bsvz's BRC-52 certificate code and field cipher as `@import("chain").bsvz.auth.certificates`.
 
 | pin | commit | why |
 |---|---|---|
-| `opldotdev/bsvz` `main` | `add9045` | the library itself: Chronicle by default, Zig 0.16, and the `usize` cast wasm32 needs (opldotdev/bsvz#2 and #3, merged) |
+| `opldotdev/bsvz` `main` | `629a281` | the library itself, with the BRC-52 certificate code (`bsvz.auth.certificates`, #4) on top of `add9045` (Chronicle by default, Zig 0.16, the wasm32 cast; #2, #3) |
 
 ## Build and test
 

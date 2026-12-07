@@ -4,12 +4,12 @@
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0x6cf97c210405ba62,
     .dependencies = .{
-        // opldotdev/bsvz main (add9045): Chronicle by default, Zig 0.16, and the usize
-        // cast wasm32 needs (opldotdev/bsvz#2, #3). Lazy: only the
-        // wallet module fetches it.
+        // opldotdev/bsvz main (629a281): Chronicle by default, Zig 0.16, the usize cast wasm32
+        // needs (opldotdev/bsvz#2, #3), and the BRC-52 certificate code (`auth.certificates`,
+        // opldotdev/bsvz#4). Lazy: only the chain and wallet modules fetch it.
         .bsvz = .{
-            .url = "git+https://github.com/opldotdev/bsvz#add90459a52b729e8abf3707e75cf68984f260f1",
-            .hash = "bsvz-0.1.0-wvsL-e5NGAAriF1IwX2HlSIv8JEW7SvxsjVvNPJKzPlp",
+            .url = "git+https://github.com/opldotdev/bsvz#629a28194e1a6883069911e149e50641ee93d3cf",
+            .hash = "bsvz-0.1.0-wvsL-ezvGAD8wxGKFyTclPKHUvQvsFyPeRCpV8Y7Jtib",
             .lazy = true,
         },
     },

@@ -930,3 +930,39 @@ test "pathsFor: K leaves of one block — the one descent against the one-leaf p
         try std.testing.expect(new.reads <= old.reads);
     }
 }
+
+// bsvz's BRC-52 certificate code, as a program reaches it (`chain.bsvz.auth.certificates`), in this
+// target: a certificate go-sdk v1.7.10 signed (bsvz src/auth/fixtures, "handle, plaintext fields")
+// serializes to go-sdk's bytes and verifies; and a field go-sdk encrypted decrypts with its key and
+// encrypts back to the same bytes with its IV ("handle", issued).
+test "bsvz BRC-52 certificates" {
+    const certs = bsvz.auth.certificates;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: certs.Certificate = .{
+        .type_ = undefined,
+        .serial_number = undefined,
+        .subject = undefined,
+        .certifier = undefined,
+        .fields = &.{ .{ .name = "handle", .value = "YWxpY2U=" }, .{ .name = "domain", .value = "MXNhdC5hcHA=" } },
+        .signature = try unhex(a, "3045022100d18af4d38ade14a81cde0f35e05ec23e93a09135e19920e5cfae4e372ab977ab022030b72348d5e3a25fa99e42ad824c2438caff831f7f2f5ad7381801f727d87d80"),
+    };
+    try std.base64.standard.Decoder.decode(&c.type_, "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=");
+    try std.base64.standard.Decoder.decode(&c.serial_number, "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=");
+    _ = try std.fmt.hexToBytes(&c.subject, "0396d41a24ac47653adeac5a88288c050701ade583e9145d2535d4536c856ece92");
+    _ = try std.fmt.hexToBytes(&c.certifier, "037c2ae4c09d59467f885e2c51599315487f36c206381e05b636a8434b2c1d1978");
+    const want = try unhex(a, "5e00857547f111c23edf1b438ec22e4808cc979130cc2523b10738e5db35942f0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f200396d41a24ac47653adeac5a88288c050701ade583e9145d2535d4536c856ece92037c2ae4c09d59467f885e2c51599315487f36c206381e05b636a8434b2c1d19780000000000000000000000000000000000000000000000000000000000000000000206646f6d61696e0c4d584e68644335686348413d0668616e646c6508595778705932553d");
+    try std.testing.expectEqualSlices(u8, want, try c.toBinaryAlloc(a, false));
+    try std.testing.expect(try c.verify(a));
+    c.serial_number[0] ^= 1;
+    try std.testing.expect(!try c.verify(a));
+
+    var key: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&key, "7c6da0effb191a0a297cd68fef36a1d1bd8c644dd9e084d9ca0b8b6e21a46af6");
+    const b64 = "41ZowXa4GveuskJMyG4kbBygWdxpfvsfN96+8lUT9x5NpD7Z1t9XL+T+D0UtZEXfpW4jSCo=";
+    const value = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(b64));
+    try std.base64.standard.Decoder.decode(value, b64);
+    try std.testing.expectEqualStrings("alice", try certs.decryptField(a, key, value));
+    try std.testing.expectEqualSlices(u8, value, try certs.encryptField(a, key, value[0..32].*, "alice"));
+}
