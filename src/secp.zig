@@ -26,6 +26,19 @@ pub fn anyoneKey(identity: []const u8, invoice: []const u8) !Secp {
     return p.add(g);
 }
 
+/// The public key the counterparty `anyone` (private key 1) holds for invoice
+/// "<level>-<name>-<keyID>" with `identity` as its counterparty — what `identity`'s wallet answers
+/// to getPublicKey with counterparty anyone and forSelf false (BRC-42: anyone's key 1·G plus
+/// HMAC(shared, invoice)·G, the shared secret the identity itself): anyone can compute it.
+pub fn anyoneOtherKey(identity: []const u8, invoice: []const u8) !Secp {
+    const p = try Secp.fromSec1(identity);
+    const shared = p.toCompressedSec1();
+    var h: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&h, invoice, &shared);
+    const g = try Secp.basePoint.mul(reduce(h), .big);
+    return Secp.basePoint.add(g);
+}
+
 const Sig = struct { r: [32]u8, s: [32]u8 };
 
 fn parseDer(d: []const u8) ?Sig {
@@ -80,12 +93,18 @@ fn toFixed(b: []const u8) ?[32]u8 {
 
 /// ECDSA verify of a DER signature over sha256(data) by `key`.
 pub fn verify(key: Secp, data: []const u8, der: []const u8) bool {
+    var z: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &z, .{});
+    return verifyDigest(key, z, der);
+}
+
+/// ECDSA verify of a DER signature over the 32-byte digest `z` as given (BRC-100 createSignature's
+/// `hashToDirectlySign`) by `key`.
+pub fn verifyDigest(key: Secp, z: [32]u8, der: []const u8) bool {
     const sig = parseDer(der) orelse return false;
     const r = std.mem.readInt(u256, &sig.r, .big);
     const s = std.mem.readInt(u256, &sig.s, .big);
     if (r == 0 or r >= n_order or s == 0 or s >= n_order) return false;
-    var z: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(data, &z, .{});
     const sS = scalar.Scalar.fromBytes(sig.s, .big) catch return false;
     const w = sS.invert();
     const zS = scalar.Scalar.fromBytes(reduce(z), .big) catch return false;
@@ -135,4 +154,32 @@ pub fn isIdentity(s: []const u8) bool {
     if (s.len != 66 or s[0] != '0' or (s[1] != '2' and s[1] != '3')) return false;
     for (s[2..]) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
     return true;
+}
+
+test "verifyDigest: a signature over sha256(data) verifies by its digest; another digest does not" {
+    const E = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
+    const kp = try E.KeyPair.generateDeterministic([_]u8{7} ** E.KeyPair.seed_length);
+    const sig = try kp.sign("the data", null);
+    var buf: [E.Signature.der_encoded_length_max]u8 = undefined;
+    const der = sig.toDer(&buf);
+    const key = try Secp.fromSec1(&kp.public_key.toCompressedSec1());
+    var z: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("the data", &z, .{});
+    try std.testing.expect(verify(key, "the data", der));
+    try std.testing.expect(verifyDigest(key, z, der));
+    z[0] ^= 1;
+    try std.testing.expect(!verifyDigest(key, z, der));
+}
+
+test "anyoneOtherKey: anyone's child for an identity is 1·G plus the same tweak anyoneKey adds to the identity" {
+    const E = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
+    const kp = try E.KeyPair.generateDeterministic([_]u8{9} ** E.KeyPair.seed_length);
+    const id = kp.public_key.toCompressedSec1();
+    const mine = try anyoneKey(&id, "2-x-k");
+    const theirs = try anyoneOtherKey(&id, "2-x-k");
+    // mine - identity == theirs - G (both the tweak·G).
+    const p = try Secp.fromSec1(&id);
+    const t1 = mine.sub(p);
+    const t2 = theirs.sub(Secp.basePoint);
+    try std.testing.expectEqualSlices(u8, &t1.toCompressedSec1(), &t2.toCompressedSec1());
 }

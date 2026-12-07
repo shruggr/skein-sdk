@@ -32,7 +32,9 @@ pub const raw = struct {
     pub extern "skein" fn @"await"(x: [*]const u8, x_len: u32) i32;
     pub extern "skein" fn head(name: [*]const u8, name_len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn advance(name: [*]const u8, name_len: u32, tree: [*]const u8, tree_len: u32) i32;
-    pub extern "skein" fn wallet(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    /// skein next: key work is a launched thread — a BRC-100 request frame → the signing thread's
+    /// identity (the signer app's import: the kernel service `signer`).
+    pub extern "skein" fn sign(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn call(prog: [*]const u8, prog_len: u32, func: [*]const u8, func_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     /// 0.20.0 (shruggr/skein call permissions): a named in-VM call; the kernel checks the name.
@@ -165,7 +167,7 @@ pub fn keep(c: []const u8) !void {
 
 /// `await(<thread>)` (skein next): THIS thread resumes, once, when the thread `origin` (one this step
 /// launched, or any other) comes to rest for good — input `resolved` [{thread, state, result, error}].
-/// The step ends waiting. A thread already at rest is refused (read its state instead).
+/// The step ends waiting. A thread already at rest resumes this one at once, in a fresh step.
 pub fn awaitThread(origin: []const u8) !void {
     if (raw.@"await"(origin.ptr, n32(origin.len)) < 0) return failed();
 }
@@ -197,9 +199,13 @@ pub fn launch(a: Allocator, prog: []const u8, args: []const u8) ![]u8 {
 // kernel's, changed by root's requests at a `kernel.route` row, never by a program import. (The
 // chain slice's `subscribe` above is a fact the app emits, not an import.)
 
-/// A BRC-100 wire frame to the signer → its result frame (a recorded call in a step).
-pub fn wallet(a: Allocator, frame: []const u8) ![]u8 {
-    return result(a, raw.wallet, .{ frame.ptr, n32(frame.len) });
+/// Key work (skein next, design section 6): a BRC-100 request frame (8, 11, 12, 13, 15) → the
+/// identity of the signing thread the kernel launched for it. The thread starts when this step
+/// ends; the host answers it, the kernel checks the answer where it can and ends the thread with
+/// it. Only the holder of the kernel service `signer` (the signer app) may call it; every other
+/// program asks the signer app (lib/signer.zig) and awaits the thread.
+pub fn sign(a: Allocator, frame: []const u8) ![]u8 {
+    return result(a, raw.sign, .{ frame.ptr, n32(frame.len) });
 }
 
 /// Emit an event (skein next: the one way out): `event` a map {event: <name>, …fields} — a fact

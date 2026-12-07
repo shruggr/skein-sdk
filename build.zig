@@ -17,10 +17,12 @@
 //              shruggr/skein#125, moved out of skein-static)
 //   check      answering as a check (skein next: a row's checks and recheck): lib/check.zig
 //              {reject} | {pass} (imports cbor, sk)
-//   signer     the signer app's wire (shruggr/skein-signer): BRC-100 request   lib/signer.zig
-//              frames decoded/encoded, the names a request is called under,
-//              the client programs use in place of the raw `wallet` import
-//              (imports cbor, sk)
+//   signer     key work through the signer app (shruggr/skein-signer): the     lib/signer.zig
+//              names a request is called under (level + protocol), launching
+//              a signing thread, reading its outcome (imports cbor, sk, secp,
+//              brc100)
+//   brc100     the BRC-100 wire: request and result frames, invoices          lib/brc100.zig
+//              (std only)
 //   app        calling an app (skein docs/APPS.md §4): {fn, args} dispatch     lib/app.zig
 //              by the manifest's `provides`, args checked, `writes` enforced,
 //              the answer message; the `/call` route (imports cbor, sk, dagjson)
@@ -69,7 +71,8 @@ pub fn build(b: *std.Build) void {
     const inscription = b.addModule("inscription", .{ .root_source_file = b.path("lib/inscription.zig"), .target = target, .optimize = optimize });
     const files = b.addModule("files", .{ .root_source_file = b.path("lib/files.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk } } });
     const check = b.addModule("check", .{ .root_source_file = b.path("lib/check.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk } } });
-    const signer = b.addModule("signer", .{ .root_source_file = b.path("lib/signer.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk } } });
+    const brc100 = b.addModule("brc100", .{ .root_source_file = b.path("lib/brc100.zig"), .target = target, .optimize = optimize });
+    const signer = b.addModule("signer", .{ .root_source_file = b.path("lib/signer.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "secp", .module = secp }, .{ .name = "brc100", .module = brc100 } } });
     const app = b.addModule("app", .{ .root_source_file = b.path("lib/app.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "dagjson", .module = dagjson } } });
 
     // The component glue: no wasi-libc (wit/README.md says why).
@@ -81,7 +84,7 @@ pub fn build(b: *std.Build) void {
     wit.addObjectFile(b.path("wit/bindings/c/program_component_type.o"));
 
     const test_step = b.step("test", "every module's tests and the wallet's vector corpus, natively");
-    for ([_]*std.Build.Module{ c.cid, c.cbor, c.mst, secp, dagjson, message, inscription, files, check, app, signer }) |m| {
+    for ([_]*std.Build.Module{ c.cid, c.cbor, c.mst, secp, dagjson, message, inscription, files, check, app, brc100, signer }) |m| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
 
