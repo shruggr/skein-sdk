@@ -4,11 +4,11 @@
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0x6cf97c210405ba62,
     .dependencies = .{
-        // shruggr/bsvz branch skein-sdk: the Chronicle pin (8e1c956, opldotdev/bsvz#2)
-        // plus wallet/patches/bsvz.patch, the one hunk wasm32 needs. Lazy: only the
+        // opldotdev/bsvz main (add9045): Chronicle by default, Zig 0.16, and the usize
+        // cast wasm32 needs (opldotdev/bsvz#2, #3). Lazy: only the
         // wallet module fetches it.
         .bsvz = .{
-            .url = "git+https://github.com/shruggr/bsvz#309085f02700760637e5257415125f15f61947a7",
+            .url = "git+https://github.com/opldotdev/bsvz#add90459a52b729e8abf3707e75cf68984f260f1",
             .hash = "bsvz-0.1.0-wvsL-e5NGAAriF1IwX2HlSIv8JEW7SvxsjVvNPJKzPlp",
             .lazy = true,
         },

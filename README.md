@@ -165,10 +165,7 @@ asked for:
 
 | pin | commit | why |
 |---|---|---|
-| `shruggr/bsvz` branch `skein-sdk` | `309085f` | the Chronicle branch (`8e1c956`, open as opldotdev/bsvz#2) plus the one hunk wasm32 needs (`wallet/patches/bsvz.patch`) |
-
-When the Chronicle PR is merged upstream with that fix, the pin moves to the
-merged commit.
+| `opldotdev/bsvz` `main` | `add9045` | the library itself: Chronicle by default, Zig 0.16, and the `usize` cast wasm32 needs (opldotdev/bsvz#2 and #3, merged) |
 
 ## Build and test
 
