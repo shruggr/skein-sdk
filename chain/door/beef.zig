@@ -52,6 +52,7 @@
 // envelope need): the door proves every BEEF with skein-sdk's verifier
 // (chain/src/spv.zig) before anything is stored (door.zig).
 const std = @import("std");
+const bsvz = @import("bsvz");
 const cbor = @import("cbor");
 const cidm = @import("cid");
 const Value = cbor.Value;
@@ -133,13 +134,9 @@ const Reader = struct {
         return std.mem.readInt(u32, (try r.take(4))[0..4], .little);
     }
     fn varint(r: *Reader) Error!u64 {
-        const f = try r.byte();
-        return switch (f) {
-            0xfd => std.mem.readInt(u16, (try r.take(2))[0..2], .little),
-            0xfe => try r.u32le(),
-            0xff => std.mem.readInt(u64, (try r.take(8))[0..8], .little),
-            else => f,
-        };
+        const v = bsvz.primitives.varint.VarInt.parse(r.b[r.i..]) catch return error.Malformed;
+        r.i += v.len;
+        return v.value;
     }
     /// A count of items at least `min` bytes each: no more than what is left could hold.
     fn count(r: *Reader, min: usize) Error!usize {
@@ -201,7 +198,7 @@ pub fn bumpOf(a: std.mem.Allocator, bytes: []const u8) Error!Bump {
 }
 
 pub fn txidOf(raw: []const u8) [32]u8 {
-    return cidm.dblSha256(raw);
+    return bsvz.crypto.hash.hash256(raw).bytes;
 }
 
 /// Decode a BEEF (any form of `patterns`): the transactions in wire order, the BUMPs with their
@@ -270,7 +267,7 @@ pub const Revealed = struct { root: [32]u8, nodes: []const Node };
 
 fn parentOf(left: [32]u8, right: [32]u8) Node {
     const bytes = left ++ right;
-    return .{ .hash = cidm.dblSha256(&bytes), .bytes = bytes };
+    return .{ .hash = bsvz.crypto.hash.hash256(&bytes).bytes, .bytes = bytes };
 }
 
 const Level = std.AutoArrayHashMapUnmanaged(u64, [32]u8);
@@ -438,18 +435,8 @@ fn digest32(c: []const u8) Error![32]u8 {
 }
 
 fn putVarint(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u64) !void {
-    if (v < 0xfd) {
-        try out.append(a, @intCast(v));
-    } else if (v <= 0xffff) {
-        try out.append(a, 0xfd);
-        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(v))));
-    } else if (v <= 0xffff_ffff) {
-        try out.append(a, 0xfe);
-        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(v))));
-    } else {
-        try out.append(a, 0xff);
-        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u64, v)));
-    }
+    var b: [9]u8 = undefined;
+    try out.appendSlice(a, b[0 .. bsvz.primitives.varint.VarInt.encodeInto(&b, v) catch unreachable]);
 }
 
 fn putU32(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u32) !void {

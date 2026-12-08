@@ -2,6 +2,7 @@
 // and its base32 multibase text form ("bafy…", "baf4…", "bafk…"), as
 // multiformats' CID does it (src/runtime/cid.ts, tree.ts, programs.ts).
 const std = @import("std");
+const bsvz = @import("bsvz");
 
 pub const DAG_CBOR: u64 = 0x71;
 pub const RAW: u64 = 0x55;
@@ -183,7 +184,7 @@ pub fn hashMatches(c: []const u8, bytes: []const u8) bool {
     if (p.codec == BITCOIN_TX or p.codec == BITCOIN_BLOCK) {
         if (p.mh != DBL_SHA2_256 or p.digest.len != 32) return false;
         if (p.codec == BITCOIN_BLOCK and bytes.len != 80) return false;
-        return std.mem.eql(u8, &dblSha256(bytes), p.digest);
+        return std.mem.eql(u8, &bsvz.crypto.hash.hash256(bytes).bytes, p.digest);
     }
     if (p.codec != GIT_RAW and p.codec != RAW and p.codec != DAG_CBOR) return false;
     if (p.mh == SHA1) {
@@ -199,17 +200,10 @@ pub fn hashMatches(c: []const u8, bytes: []const u8) bool {
     return false;
 }
 
-pub fn dblSha256(bytes: []const u8) [32]u8 {
-    var a: [32]u8 = undefined;
-    var b: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &a, .{});
-    std.crypto.hash.sha2.Sha256.hash(&a, &b, .{});
-    return b;
-}
 
 /// The CID of a transaction or a merkle node (bitcoin-tx), or a block header (bitcoin-block).
 pub fn ofBitcoin(alloc: std.mem.Allocator, codec: u64, bytes: []const u8) ![]u8 {
-    return create(alloc, codec, DBL_SHA2_256, &dblSha256(bytes));
+    return create(alloc, codec, DBL_SHA2_256, &bsvz.crypto.hash.hash256(bytes).bytes);
 }
 
 test "bitcoin-tx and bitcoin-block: the CID is the txid / the block hash" {

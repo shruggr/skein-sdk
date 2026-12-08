@@ -245,7 +245,7 @@ fn fullTree(a: std.mem.Allocator, leaves: []const [32]u8) ![]const []const [32]u
         for (up, 0..) |*u, i| {
             const l = cur[2 * i];
             const r = if (2 * i + 1 < cur.len) cur[2 * i + 1] else l;
-            u.* = lib.store.dblSha256(&(l ++ r));
+            u.* = bsvz.crypto.hash.hash256(&(l ++ r)).bytes;
         }
         try levels.append(a, up);
     }
@@ -274,7 +274,7 @@ test "merkle nodes: three transactions of one regtest block, proven by separate 
     const a = arena_state.allocator();
     // Seven transactions (the odd level ends duplicate their last node): prove 1, 4 and 6.
     var leaves: [7][32]u8 = undefined;
-    for (&leaves, 0..) |*l, i| l.* = lib.store.dblSha256(&.{ 'l', @as(u8, @intCast(i)) });
+    for (&leaves, 0..) |*l, i| l.* = bsvz.crypto.hash.hash256(&.{ 'l', @as(u8, @intCast(i)) }).bytes;
     const tree = try fullTree(a, &leaves);
     const root = tree[tree.len - 1][0];
     const picks = [_]u64{ 1, 4, 6 };
@@ -803,7 +803,7 @@ const Block = struct {
     tree: []const []const [32]u8,
     fn init(a: std.mem.Allocator, size: usize) !Block {
         var b: Block = .{ .ms = lib.store.MemStore.init(std.testing.allocator), .leaves = try a.alloc([32]u8, size), .tree = undefined };
-        for (b.leaves, 0..) |*l, i| l.* = lib.store.dblSha256(std.mem.asBytes(&i));
+        for (b.leaves, 0..) |*l, i| l.* = bsvz.crypto.hash.hash256(std.mem.asBytes(&i)).bytes;
         b.tree = try fullTree(a, b.leaves);
         try putTree(b.ms.store(), b.tree);
         return b;

@@ -1,8 +1,11 @@
 //! BRC-100 wire frames for the ProtoWallet's key operations (8 getPublicKey, 11 encrypt, 12
 //! decrypt, 13 createHmac, 14 verifyHmac, 15 createSignature, 16 verifySignature), decoded and
 //! encoded exactly as ts-sdk's WalletWireProcessor / WalletWireTransceiver and go-sdk's
-//! serializer lay them out, and their result frames. Std only: the kernel (its signing check),
-//! the SDK's signer client and the signer app read the same frames with this one decoder.
+//! serializer lay them out, and their result frames; and the frame of each key operation bsvz's
+//! ProtoWallet asks of its key operations (`identity_key`, `derivePublicKey`, `signDigest`,
+//! `withData`), their answers read into bsvz's types. The kernel (its signing check and its own
+//! asks), the SDK's signer client and the signer app build and read the same frames with this one
+//! module.
 //!
 //! A frame: [call][originator length u8][originator] then, for every call but
 //! an identity-key getPublicKey, the key parameters
@@ -20,6 +23,13 @@
 //! key, createSignature the DER signature, encrypt/decrypt the bytes, createHmac the 32-byte HMAC,
 //! verifyHmac/verifySignature one byte), or an error code ≠ 0 ‖ varint ‖ message ‖ varint ‖ stack.
 const std = @import("std");
+const bsvz = @import("bsvz");
+const ec = bsvz.primitives.ec;
+const kd = bsvz.primitives.key_deriver;
+const brc43 = bsvz.primitives.brc43;
+pub const DerSignature = bsvz.crypto.DerSignature;
+pub const ProtoWalletWith = bsvz.wallet.proto_wallet.ProtoWalletWith;
+pub const ProtoWallet = bsvz.wallet.proto_wallet.ProtoWallet;
 
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
@@ -220,23 +230,9 @@ const Writer = struct {
         try w.out.appendSlice(w.a, b);
     }
     fn varint(w: *Writer, v: usize) !void {
-        if (v < 0xfd) return w.byte(@intCast(v));
-        if (v <= 0xffff) {
-            try w.byte(0xfd);
-            var b: [2]u8 = undefined;
-            std.mem.writeInt(u16, &b, @intCast(v), .little);
-            return w.raw(&b);
-        }
-        if (v <= 0xffff_ffff) {
-            try w.byte(0xfe);
-            var b: [4]u8 = undefined;
-            std.mem.writeInt(u32, &b, @intCast(v), .little);
-            return w.raw(&b);
-        }
-        try w.byte(0xff);
-        var b: [8]u8 = undefined;
-        std.mem.writeInt(u64, &b, @intCast(v), .little);
-        return w.raw(&b);
+        var b: [9]u8 = undefined;
+        const n = bsvz.primitives.varint.VarInt.encodeInto(&b, v) catch unreachable;
+        return w.raw(b[0..n]);
     }
     fn bytes(w: *Writer, b: []const u8) !void {
         try w.varint(b.len);
@@ -320,13 +316,50 @@ pub fn encode(a: Allocator, q: Request) ![]u8 {
     return w.out.toOwnedSlice(a);
 }
 
-// ---------------------------------------------------------------- the derivation's reading
+// ---------------------------------------------------------------- the key operations as frames
 
-/// A protocol name as the derivation reads it (BRC-43 computeInvoiceNumber:
-/// trimmed, lower case). ASCII only: whatever this maps together, the
-/// derivation maps together too.
+/// A protocol name as the derivation reads it (bsvz brc43: trimmed, lower case, and BRC-43's
+/// rules), allocated; an error for a name BRC-43 refuses.
 pub fn protocolName(a: Allocator, p: []const u8) ![]u8 {
-    return std.ascii.allocLowerString(a, std.mem.trim(u8, p, &std.ascii.whitespace));
+    var buf: [brc43.protocol_name_max_linkage]u8 = undefined;
+    const n = try brc43.normalizeProtocolId(p, &buf);
+    return a.dupe(u8, buf[0..n]);
+}
+
+/// The counterparty as the frame carries it.
+pub fn counterpartyOf(c: kd.Counterparty) Counterparty {
+    return switch (c.type_) {
+        .self => .self,
+        .anyone => .anyone,
+        .other => .{ .key = c.public_key.?.toCompressedSec1() },
+    };
+}
+
+/// The request for each key operation bsvz's ProtoWalletWith asks of its KeyOps (BRC-100 calls 8,
+/// 15, 11, 12, 13).
+pub const identity_key: Request = .{ .op = .get_public_key, .identity = true, .privileged = false, .seek_permission = false };
+pub fn derivePublicKey(protocol: kd.Protocol, key_id: []const u8, cp: kd.Counterparty, for_self: bool) Request {
+    return .{ .op = .get_public_key, .level = protocol.security_level, .protocol = protocol.name, .key_id = key_id, .counterparty = counterpartyOf(cp), .privileged = false, .for_self = for_self, .seek_permission = false };
+}
+pub fn signDigest(protocol: kd.Protocol, key_id: []const u8, cp: kd.Counterparty, digest: [32]u8) Request {
+    return .{ .op = .create_signature, .level = protocol.security_level, .protocol = protocol.name, .key_id = key_id, .counterparty = counterpartyOf(cp), .privileged = false, .hash = digest, .seek_permission = false };
+}
+pub fn withData(op: Op, protocol: kd.Protocol, key_id: []const u8, cp: kd.Counterparty, data: []const u8) Request {
+    return .{ .op = op, .level = protocol.security_level, .protocol = protocol.name, .key_id = key_id, .counterparty = counterpartyOf(cp), .privileged = false, .data = data, .seek_permission = false };
+}
+
+/// The answers, read into bsvz's types.
+pub fn publicKeyOf(body: []const u8) !ec.PublicKey {
+    if (!resultShape(.get_public_key, body)) return error.BadAnswer;
+    return ec.PublicKey.fromSec1(body);
+}
+pub fn signatureOf(body: []const u8) !DerSignature {
+    if (!resultShape(.create_signature, body)) return error.BadAnswer;
+    return DerSignature.fromDer(body);
+}
+pub fn hmacOf(body: []const u8) ![32]u8 {
+    if (!resultShape(.create_hmac, body)) return error.BadAnswer;
+    return body[0..32].*;
 }
 
 /// The counterparty normalized: the call's default when absent
@@ -344,12 +377,6 @@ pub fn party(op: Op, c: Counterparty, identity: ?[33]u8) Party {
         else
             .{ .key = k },
     };
-}
-
-/// The BRC-43 invoice number a request derives under: "<level>-<protocol>-<keyID>", the protocol
-/// as the derivation reads it.
-pub fn invoice(a: Allocator, q: Request) ![]u8 {
-    return std.fmt.allocPrint(a, "{d}-{s}-{s}", .{ q.level, try protocolName(a, q.protocol), q.key_id });
 }
 
 // ---------------------------------------------------------------- result frames
@@ -457,12 +484,34 @@ test "decode/encode: every call round-trips" {
     }
 }
 
-test "decode: the kernel's createSignature layout (kernel-zig/src/signer.zig)" {
-    // 15, empty originator, level 2, "abcde", "k", self, privileged false, no reason, data "xy", seekPermission false.
-    const f = [_]u8{ 15, 0, 2, 5, 'a', 'b', 'c', 'd', 'e', 1, 'k', 11, 0, 0xff, 1, 2, 'x', 'y', 0 };
-    const q = try decode(&f);
-    try testing.expectEqual(Op.create_signature, q.op);
-    try testing.expectEqualStrings("xy", q.data.?);
+test "the key operations' frames: one builder; go-sdk's bytes; privileged and seekPermission false" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // derivePublicKey is go-sdk's getPublicKey frame (the vector above).
+    const other = try ec.PublicKey.fromSec1(&unhexT("025e941cf6293fc6ef61a841166a3dc3f402e4728cf7e9aace1a530a954dbdce9e"));
+    const f = unhexT("080000020c3332343136343531363164381163484a6c5a6d6c34206333566d5a6d6c34025e941cf6293fc6ef61a841166a3dc3f402e4728cf7e9aace1a530a954dbdce9e00ff0100");
+    try testing.expectEqualSlices(u8, &f, try encode(a, derivePublicKey(.{ .security_level = 2, .name = "3241645161d8" }, "cHJlZml4 c3VmZml4", .{ .type_ = .other, .public_key = other }, true)));
+    try testing.expectEqualSlices(u8, &.{ 8, 0, 1, 0, 0xff, 0 }, try encode(a, identity_key));
+    // 15, empty originator, level 2, "abcde", "k", self, privileged false, no reason, hash, seekPermission false.
+    const d = [_]u8{9} ** 32;
+    try testing.expectEqualSlices(u8, &[_]u8{ 15, 0, 2, 5, 'a', 'b', 'c', 'd', 'e', 1, 'k', 11, 0, 0xff, 2 } ++ d ++ [_]u8{0}, try encode(a, signDigest(.{ .security_level = 2, .name = "abcde" }, "k", .{}, d)));
+    // 11/12/13: anyone, data.
+    for ([_]Op{ .encrypt, .decrypt, .create_hmac }) |op| {
+        const e = try encode(a, withData(op, .{ .security_level = 1, .name = "swap order" }, "1", .{ .type_ = .anyone }, "xy"));
+        const q = try decode(e);
+        try testing.expectEqual(op, q.op);
+        try testing.expectEqual(Counterparty.anyone, q.counterparty);
+        try testing.expectEqualStrings("xy", q.data.?);
+        try testing.expectEqual(@as(?bool, false), q.privileged);
+        try testing.expectEqual(@as(?bool, false), q.seek_permission);
+    }
+    // The answers read into bsvz's types; a wrong shape refused.
+    try testing.expectEqualSlices(u8, &other.toCompressedSec1(), &(try publicKeyOf(&other.toCompressedSec1())).toCompressedSec1());
+    try testing.expectError(error.BadAnswer, publicKeyOf("short"));
+    try testing.expectEqualSlices(u8, "\x30\x06abcdef", (try signatureOf("\x30\x06abcdef")).asSlice());
+    try testing.expectEqual([_]u8{7} ** 32, try hmacOf(&([_]u8{7} ** 32)));
+    try testing.expectError(error.BadAnswer, hmacOf("x"));
 }
 
 test "decode: refusals" {
@@ -479,7 +528,7 @@ test "decode: refusals" {
     try testing.expectError(error.BadFrame, decode(&.{ 15, 0, 1, 1, 'a', 0, 11, 0, 0xff, 3, 0 })); // data flag 3
 }
 
-test "party and invoice: the derivation's reading" {
+test "party and the protocol name: the derivation's reading (BRC-43)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -488,7 +537,9 @@ test "party and invoice: the derivation's reading" {
     try testing.expectEqual(Party.self, party(.encrypt, .none, null));
     try testing.expectEqual(Party.anyone, party(.encrypt, .{ .key = ANYONE }, null));
     try testing.expectEqual(Party.self, party(.encrypt, .{ .key = id }, id));
-    try testing.expectEqualStrings("2-certificate signature-k 1", try invoice(a, .{ .op = .create_signature, .level = 2, .protocol = " Certificate Signature ", .key_id = "k 1" }));
+    try testing.expectEqualStrings("certificate signature", try protocolName(a, " Certificate Signature "));
+    try testing.expectError(error.ProtocolIdTooShort, protocolName(a, "abc"));
+    try testing.expectError(error.InvalidProtocolCharacter, protocolName(a, "a/b/c d"));
 }
 
 test "result frames: ok, the wallet's error, the shapes" {

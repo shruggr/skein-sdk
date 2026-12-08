@@ -11,6 +11,7 @@
 //! reaches. Keys are bytes, ordered bytewise; values are the kernel codec's
 //! IPLD values (links, bytes, numbers, null).
 const std = @import("std");
+const bsvz = @import("bsvz");
 const cbor = @import("cbor.zig");
 pub const mst = @import("mst");
 
@@ -94,7 +95,7 @@ pub const Codec = enum(u8) { block = 0xb0, tx = 0xb1 };
 /// dbl-sha2-256 (0x56): the digest is the txid / block hash / merkle hash in
 /// internal byte order.
 pub fn bitcoinCid(codec: Codec, bytes: []const u8) [37]u8 {
-    return hashCid(codec, dblSha256(bytes));
+    return hashCid(codec, bsvz.crypto.hash.hash256(bytes).bytes);
 }
 
 /// The bitcoin CID naming a hash (a txid, a block hash, a merkle node's hash).
@@ -108,13 +109,6 @@ pub fn bitcoinHash(cid: []const u8) ?[32]u8 {
     return cid[5..37].*;
 }
 
-pub fn dblSha256(bytes: []const u8) [32]u8 {
-    var a: [32]u8 = undefined;
-    var b: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &a, .{});
-    std.crypto.hash.sha2.Sha256.hash(&a, &b, .{});
-    return b;
-}
 
 /// An in-memory store for tests: CIDv1 dag-cbor sha2-256, as the runtime names records.
 pub const MemStore = struct {
@@ -209,7 +203,7 @@ pub const MemStore = struct {
         const self: *MemStore = @ptrCast(@alignCast(ptr));
         if (bitcoinHash(cid)) |h| {
             if (cid[1] == 0xb0 and bytes.len != 80) return error.HashMismatch;
-            if (!std.mem.eql(u8, &h, &dblSha256(bytes))) return error.HashMismatch;
+            if (!std.mem.eql(u8, &h, &bsvz.crypto.hash.hash256(bytes).bytes)) return error.HashMismatch;
         } else if (cid.len == 36 and std.mem.eql(u8, cid[0..4], &.{ 0x01, 0x71, 0x12, 0x20 })) {
             if (!std.mem.eql(u8, cid, &cbor.cidOf(bytes))) return error.HashMismatch;
         } else if (cid.len == 36 and std.mem.eql(u8, cid[0..4], &.{ 0x01, 0x55, 0x12, 0x20 })) {

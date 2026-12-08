@@ -267,16 +267,6 @@ pub fn isKey(b: ?[]const u8) bool {
     return k.len == 33 and (k[0] == 2 or k[0] == 3);
 }
 
-pub fn hex(a: Allocator, b: []const u8) ![]u8 {
-    const out = try a.alloc(u8, b.len * 2);
-    const digits = "0123456789abcdef";
-    for (b, 0..) |x, i| {
-        out[2 * i] = digits[x >> 4];
-        out[2 * i + 1] = digits[x & 15];
-    }
-    return out;
-}
-
 pub fn unhex(a: Allocator, s: []const u8) ?[]u8 {
     if (s.len % 2 != 0) return null;
     const out = a.alloc(u8, s.len / 2) catch return null;

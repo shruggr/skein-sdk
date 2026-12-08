@@ -3,6 +3,7 @@
 //! tracker over them. Hashes are kept in internal byte order (as hashed); the
 //! display form (hex) is byte-reversed.
 const std = @import("std");
+const bsvz = @import("bsvz");
 
 pub const size = 80;
 
@@ -40,11 +41,7 @@ pub const Header = struct {
 
 /// Double SHA-256 of the 80 bytes, internal byte order.
 pub fn hash(raw: *const [size]u8) [32]u8 {
-    var a: [32]u8 = undefined;
-    var b: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(raw, &a, .{});
-    std.crypto.hash.sha2.Sha256.hash(&a, &b, .{});
-    return b;
+    return bsvz.crypto.hash.hash256(raw).bytes;
 }
 
 /// The target a compact `bits` encodes, or null when it is not a usable

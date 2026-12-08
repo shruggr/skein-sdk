@@ -42,7 +42,7 @@ pub const Revealed = struct {
 
 fn parent(left: [32]u8, right: [32]u8) Node {
     const bytes = left ++ right;
-    return .{ .hash = store_mod.dblSha256(&bytes), .bytes = bytes };
+    return .{ .hash = bsvz.crypto.hash.hash256(&bytes).bytes, .bytes = bytes };
 }
 
 /// The nodes a BUMP reveals: at each level, every pair of siblings it gives

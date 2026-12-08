@@ -7,6 +7,7 @@
 //! field of a body, no event record), and stores nothing itself (its blocks are the caller's to
 //! name). `pointerOf` is its work over one BEEF's bytes (the chain app's `validate` calls it too).
 const std = @import("std");
+const bsvz = @import("bsvz");
 const cbor = @import("cbor");
 const cidm = @import("cid");
 const mst = @import("mst");
@@ -323,7 +324,7 @@ test "chain.beef: the BEEF proven, always (#121) — an unproven child of a prov
     const header = try a.alloc(u8, 80);
     @memset(header, 0);
     header[0] = 1;
-    header[36..68].* = cidm.dblSha256(&(sib ++ ptxid));
+    header[36..68].* = bsvz.crypto.hash.hash256(&(sib ++ ptxid)).bytes;
     try chainState(a, &s, 200, header);
 
     // The child spends output 0 (OP_TRUE: an empty unlocking script verifies); unmined.

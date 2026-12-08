@@ -38,6 +38,7 @@
 //! record stands for, no envelope. Lookups and gossip serialize with them;
 //! `parsed` is the same bytes through `beef.parse`.
 const std = @import("std");
+const bsvz = @import("bsvz");
 const cbor = @import("cbor.zig");
 const store_mod = @import("store.zig");
 const beef = @import("beef.zig");
@@ -72,18 +73,8 @@ pub fn envelopeOf(v: Value) ?Envelope {
 }
 
 fn putVarint(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u64) !void {
-    if (v < 0xfd) {
-        try out.append(a, @intCast(v));
-    } else if (v <= 0xffff) {
-        try out.append(a, 0xfd);
-        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(v))));
-    } else if (v <= 0xffff_ffff) {
-        try out.append(a, 0xfe);
-        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(v))));
-    } else {
-        try out.append(a, 0xff);
-        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u64, v)));
-    }
+    var b: [9]u8 = undefined;
+    try out.appendSlice(a, b[0 .. bsvz.primitives.varint.VarInt.encodeInto(&b, v) catch unreachable]);
 }
 
 fn putU32(a: std.mem.Allocator, out: *std.ArrayList(u8), v: u32) !void {

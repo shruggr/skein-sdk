@@ -14,12 +14,11 @@ programs build against it too, so each file has one copy, here. Version
 | `app` | `lib/app.zig` | calling an app: `{fn, args}` dispatched by the manifest's `provides` (read from `<app>/app`), args checked against the declared shapes, `writes: false` enforced, the answer message to the sender, the `/call` route, the app's state |
 | `filter` | `lib/filter.zig` | answering as a filter (skein `docs/APPS.md` §2, shruggr/skein#143): `reject`, `answer`, `pass` (a principal, a rewritten request, blocks), `answerOf` (a route handler's http answer as a filter's), `isFilter`, `write` |
 | `files` | `lib/files.zig` | files from a git tree for an http handler (shruggr/skein#125, moved out of skein-static): `serve(a, req, tree, rowOptions(req))` answers the request from the tree under the row's `root`, with its `index` for a directory, a 301 for a directory named without its `/`, the blob's CID as the ETag (304 on `If-None-Match`), the content type by extension, 404 (missing, `..`, NUL, a bad escape) and 405 (`Allow: GET, HEAD`) |
-| `brc100` | `lib/brc100.zig` | the BRC-100 wire frames of the ProtoWallet's key operations (8, 11-16) and their result frames, std only: the one decoder the kernel's signing check, the signer client and the signer app read |
-| `signer` | `lib/signer.zig` | key work as a launched thread (skein next): launch a key operation through the signer app under its purpose (`1/<protocol>`, `2/<protocol>`, `*`), `sk.awaitThread` it, read its `outcomeOf` the resumed step's input; `anyonePublicKey` and `identityOf` need no host |
+| `brc100` | `lib/brc100.zig` | the BRC-100 wire frames of the ProtoWallet's key operations (8, 11-16) and their result frames, and the frame of each key operation bsvz's `ProtoWalletWith` asks of its key operations, the answers read into bsvz's types: the one builder and decoder the kernel (its signing check, its own asks), the signer client and the signer app use |
+| `signer` | `lib/signer.zig` | key work as a launched thread (skein next): `ProtoWallet`, bsvz's BRC-100 ProtoWallet over `KeyOps`, each key operation a signing thread launched through the signer app under its purpose (`1/<protocol>`, `2/<protocol>`, `*`; a protocol BRC-43 refuses is no name). A method whose answer is not there yet launches its thread once and fails `error.NotYet`; the step awaits `pending` and, resumed, calls the same method again. The identity key and a key derived with counterparty anyone need no thread |
 | `cbor` | `src/cbor.zig` | dag-cbor values, canonical encode/decode, the CID of a value |
 | `cid` | `src/cid.zig` | CIDs: parse, format; the codecs skein uses (raw, dag-cbor, git-raw, bitcoin-block, bitcoin-tx) |
 | `mst` | `src/mst.zig` | Merkle search trees over dag-cbor blocks: the kernel's index maps and every app's maps; `range`, `prefixed`, `floor` (the greatest key at or below one), `rangeBack` (a window greatest first, stopped at a limit) |
-| `secp` | `src/secp.zig` | BRC-42 "anyone" child keys and ECDSA verification, pure Zig |
 | `dagjson` | `lib/dagjson.zig` | dag-json (manifests, `etc/*.json`) |
 | `message` | `lib/message.zig` | the mail record: `shapeProblem` (its shape and body; who sent it is the transport's to prove — a BRC-104 session, libp2p) and `problem` (plus the signature of the records that sign themselves: a claim, a host provider's answer; BRC-169's signing, checked with the sender's key alone) |
 | `inscription` | `lib/inscription.zig` | script ops read as go-sdk's `script.ReadOp` reads them (`readPush`, `readOp`: `OP_RETURN` is an ordinary op, unlike bsvz's iterator) and the 1Sat `ord` envelope (`envelope` → `Inscription`) as 1sat-stack finds it; std only; moved from skein-1color |
@@ -77,7 +76,7 @@ b.installArtifact(exe);
 ```
 
 `.wallet = false` leaves out `wallet` (the chain module stays); `.wallet = false,
-.chain = false` leaves out both and never fetches bsvz.
+.chain = false` leaves out both.
 
 A minimal app handler, named `counter`, providing `demo.counter/1` with
 `get` and `add` (its manifest declares the interface; skein's
@@ -161,19 +160,21 @@ only heads under its own name.
 
 ### bsvz
 
-`chain` and `wallet` are over [bsvz](https://github.com/opldotdev/bsvz) (the
-BSV primitives), a **lazy** dependency fetched only when one of them is
-asked for. Both re-export it (`chain.bsvz`, `wallet.bsvz`): a program reaches
-bsvz's BRC-52 certificate code and field cipher as `@import("chain").bsvz.auth.certificates`.
+Keys, signatures, hashes and transactions are [bsvz](https://github.com/opldotdev/bsvz)'s
+(the BSV library), fetched for every build: `brc100`, `signer` and `message`
+(the BRC-100 ProtoWallet, its key operations and its verdicts), `cid` (double
+SHA-256), `chain` and `wallet`. The SDK exports it as the module `bsvz`
+(`sdk.module("bsvz")`); `chain` and `wallet` re-export it (`chain.bsvz`,
+`wallet.bsvz`).
 
 | pin | commit | why |
 |---|---|---|
-| `opldotdev/bsvz` `main` | `629a281` | the library itself, with the BRC-52 certificate code (`bsvz.auth.certificates`, #4) on top of `add9045` (Chronicle by default, Zig 0.16, the wasm32 cast; #2, #3) |
+| `opldotdev/bsvz` `main` | `25941b5` | the library itself, with the BRC-100 ProtoWallet over external key operations (`wallet.proto_wallet`, #6) and the BRC-52 certificate code (`auth.certificates`, #4) on top of Chronicle by default, Zig 0.16 and the wasm32 cast (#2, #3) |
 
 ## Build and test
 
 ```
-zig build test         # cid, cbor, mst, secp, dagjson, files, filter, app; chain/test.zig; the wallet's tests and vector corpus (55 tests)
+zig build test         # cid, cbor, mst, dagjson, message, brc100, signer, files, filter, app; chain/test.zig; the wallet's tests and vector corpus
 zig build test-wasm    # the wallet's tests built for wasm32-wasi, under Node's WASI (needs node)
 ```
 
@@ -240,8 +241,8 @@ fetched dependency with `../skein-sdk` (Zig's `--fork`), with no edit to any
 | 0.2.0 | the `app` module |
 
 skein's kernel and every program in skein pin the SDK by tag (URL and hash
-in each `build.zig.zon`). The kernel takes its codecs (`cid`, `cbor`, `mst`,
-`secp`) from here, so a codec change is a log format change for skein: a new
+in each `build.zig.zon`). The kernel takes its codecs (`cid`, `cbor`, `mst`),
+its key-operation frames (`brc100`) and bsvz from here, so a codec change is a log format change for skein: a new
 tag, a new pin, and new stores. A dependency pinned by hash is a fixed
 program: a changed codec is a different program. A change to a module's API
 or to the ABI is a new minor version until 1.0.
