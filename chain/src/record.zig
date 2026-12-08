@@ -30,9 +30,10 @@
 //!                                            order: flags bit 0 a duplicate (no hash), bit 1 a client
 //!                                            txid; every hash a link (a txid or a merkle node)
 //!
-//! `wireOf` gives the exact wire bytes back from the envelope, the record and the blocks they name (the
-//! check refuses a BEEF that would not come back so: lossless, what a signature covered stays
-//! reconstructible); `beefOf` the BEEF a record stands for, no envelope; `parsed` the same bytes
+//! `wireOf` gives the exact wire bytes back from the envelope, the record and the blocks they name
+//! (lossless, what a signature covered stays reconstructible). A BUMP level written out of offset order
+//! comes back so (beef.zig keeps the wire order); a varint not minimal, or BUMP flags beyond two bits,
+//! would not, and the check refuses that BEEF (NotCanonical: the sender re-encodes); `beefOf` the BEEF a record stands for, no envelope; `parsed` the same bytes
 //! through `beef.parse`; `restore` every envelope in a value put back as its bytes.
 const std = @import("std");
 const bsvz = @import("bsvz");

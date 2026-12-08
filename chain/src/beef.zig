@@ -129,6 +129,29 @@ fn readTx(arena: std.mem.Allocator, b: []const u8, pos: *usize) Error!struct { r
 /// exactly once; programs/overlay's tests read it). Always 0 otherwise.
 pub var parses: usize = 0;
 
+/// Each level of a BUMP put back in the order its bytes wrote it. bsvz's parser sorts a level by offset
+/// (as ts-sdk's and go-sdk's do); a writer may not (go-sdk's TestBeefVerify carries mainnet BEEFs
+/// written leaf first, sibling second), and the pointer record keeps the wire order so `wireOf` gives
+/// the bytes back. Nothing computed from a BUMP depends on its order. `wire` is the BUMP's own bytes,
+/// already parsed by bsvz from the same slice: every read here is in bounds.
+fn wireOrder(p: MerklePath, wire: []const u8) void {
+    var i: usize = (VarInt.parse(wire) catch unreachable).len + 1;
+    for (p.path) |level| {
+        i += (VarInt.parse(wire[i..]) catch unreachable).len;
+        for (level) |*leaf| {
+            const off = VarInt.parse(wire[i..]) catch unreachable;
+            i += off.len;
+            const flags = wire[i];
+            i += 1;
+            leaf.* = .{ .offset = off.value, .duplicate = if (flags & 1 != 0) true else null, .txid = if (flags & 2 != 0) true else null };
+            if (flags & 1 == 0) {
+                leaf.hash = .{ .bytes = wire[i..][0..32].* };
+                i += 32;
+            }
+        }
+    }
+}
+
 pub fn parse(arena: std.mem.Allocator, bytes: []const u8) Error!Beef {
     if (@import("builtin").is_test) parses += 1;
     var pos: usize = 0;
@@ -156,10 +179,14 @@ pub fn parse(arena: std.mem.Allocator, bytes: []const u8) Error!Beef {
     const nbumps = try readVarInt(bytes, &pos);
     if (nbumps > bytes.len) return error.InvalidBeef;
     const bumps = try arena.alloc(MerklePath, @intCast(nbumps));
-    for (bumps) |*p| p.* = MerklePath.parseFromCursor(arena, bytes, &pos) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidBeef,
-    };
+    for (bumps) |*p| {
+        const start = pos;
+        p.* = MerklePath.parseFromCursor(arena, bytes, &pos) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidBeef,
+        };
+        wireOrder(p.*, bytes[start..pos]);
+    }
 
     const ntx = try readVarInt(bytes, &pos);
     if (ntx > bytes.len) return error.InvalidBeef;

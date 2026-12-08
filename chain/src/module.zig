@@ -890,7 +890,7 @@ pub fn pointerOf(a: Allocator, r: Reader, bytes: []const u8) !Pointed {
         else => return refuse(a, 400, "ERR_BEEF", "NotCanonical: the BEEF does not come back from its record ({s})", .{@errorName(e)}),
     };
     if (!std.mem.eql(u8, back_bytes, bytes))
-        return refuse(a, 400, "ERR_BEEF", "NotCanonical: the BEEF is not in its canonical encoding (a BUMP's leaves out of offset order, a varint not minimal, or flags beyond BRC-74's)", .{});
+        return refuse(a, 400, "ERR_BEEF", "NotCanonical: the BEEF is not in its canonical encoding (a varint not minimal, or BUMP flags beyond BRC-74's two bits): the sender re-encodes it", .{});
     return .{ .pass = .{ .envelope = env, .blocks = out.blocks.items, .pointer = pointer, .txid = subject, .verified = got.verified } };
 }
 
