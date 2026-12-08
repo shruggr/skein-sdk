@@ -1201,3 +1201,32 @@ test "a proven double spend: the held unproven spender of the same output lost t
     try std.testing.expectEqualSlices(u8, &y.txid, &facts.txOfLink(o.get("spentBy")).?);
     try expectNoRaw(&w.h);
 }
+
+test "Q-K: a rejection's part relies on the rejected transaction's output facts and its descendants' status facts — a spender added, or a descendant proven, in between refuses it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try World.init(a);
+    const m = try minedFund(&w, 0xd, 2);
+    const t = try spend(a, m.tx, &.{0}, 0xd1);
+    try w.submit(try beefV2(a, t.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = t } }));
+    const st = try test_host.statement(a, t.txid, "r");
+    const rej = (try module.rejectRecord(a, w.h.reader(), t.txid, "r", st.cid, st.bytes)).ok;
+    try std.testing.expect(reliesOn(rej, try facts.outputName(a, t.txid, 0)));
+    const u = try spend(a, t, &.{0}, 0xd2);
+    try w.submit(try beefV2(a, u.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = t }, .{ .tx = u } }));
+    try std.testing.expectError(error.Refused, w.h.commit(rej));
+
+    // A held descendant proven in between.
+    const rej2 = (try module.rejectRecord(a, w.h.reader(), t.txid, "r", st.cid, st.bytes)).ok;
+    try std.testing.expect(reliesOn(rej2, try facts.txName(a, u.txid)) or blk: {
+        for (rej2.writes) |x| if (std.mem.eql(u8, x.name, try facts.txName(a, u.txid))) break :blk true;
+        break :blk false;
+    });
+    const ul = [_][32]u8{ u.txid, filler(0xd2) };
+    const uh = try w.block(&ul);
+    try std.testing.expect((try w.h.proof(a, u.txid, try pathOf(a, uh, &ul, 0))) == .ok);
+    try std.testing.expectError(error.Refused, w.h.commit(rej2));
+    try std.testing.expectEqual(@as(u16, 409), (try w.h.reject(a, t.txid, "r")).?.status);
+    try w.expectWord("pending", t);
+}
