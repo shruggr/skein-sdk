@@ -78,6 +78,23 @@ pub const Beef = struct {
     }
 };
 
+/// The form `b` starts as, or null: not a BEEF. An envelope's pattern takes only when an inner BEEF's
+/// magic follows its subject (Atomic, Subject: 32 bytes; Outpoint: 36).
+pub fn recognize(b: []const u8) ?Form {
+    if (b.len < 4) return null;
+    const magic = std.mem.readInt(u32, b[0..4], .little);
+    if (magic == V1 or magic == V2) return .beef;
+    const head: usize, const form: Form = switch (magic) {
+        ATOMIC => .{ 32, .atomic },
+        SUBJECT => .{ 32, .subject },
+        OUTPOINT => .{ 36, .outpoint },
+        else => return null,
+    };
+    if (b.len < 4 + head + 4) return null;
+    const inner = std.mem.readInt(u32, b[4 + head ..][0..4], .little);
+    return if (inner == V1 or inner == V2) form else null;
+}
+
 pub fn txidOf(raw: []const u8) [32]u8 {
     return bsvz.crypto.hash.hash256(raw).bytes;
 }

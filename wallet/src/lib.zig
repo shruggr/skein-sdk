@@ -12,6 +12,7 @@ pub const chain = c.chain;
 pub const spv = c.spv;
 pub const store = c.store;
 pub const merkle = c.merkle;
+pub const read = c.read;
 pub const brc29 = @import("brc29.zig");
 pub const wire = @import("wire.zig");
 /// bsvz itself, for programs built on this library.

@@ -2,7 +2,7 @@
 //! preview1 imports with f(…, out, cap) → n and `take` for a result that did not fit
 //! (kernel-zig/src/program.zig), wrapped so a program says `sk.get(a, cid)` and gets the bytes or an
 //! error whose message `lastError()` holds. Below the imports, what a handler builds on them: its
-//! thread's kept records, events (`emitEvent`, `broadcast`), the later work (`launch`, `awaitThread`,
+//! thread's kept records, events (`emitEvent`), the later work (`launch`, `awaitThread`,
 //! `awaitName`, `on`), trees. (plan-facts-index step 4: no `chain` import, no `chainRoot` — the
 //! chain state is the chain app's facts, read with `events`.)
 //!
@@ -209,22 +209,12 @@ pub fn sign(a: Allocator, frame: []const u8) ![]u8 {
 }
 
 /// Emit an event (skein next: the one way out): `event` a map {event: <name>, …fields} — a fact
-/// under the emitting app's own name, a broadcast, or a membership declaration (subscribe, beacon,
-/// liveness) → the event record's CID. Handed to the host when this step ends without error.
+/// under the emitting app's own name, or a membership declaration (subscribe, beacon, liveness) →
+/// the event record's CID. Handed to the host when this step ends without error. (A transaction
+/// reaches the network by an instance's commit of its BEEF: the chain module hands each pending one
+/// to the broadcaster.)
 pub fn emitEvent(a: Allocator, event: Value) ![]u8 {
     const bytes = try cbor.encode(a, event);
-    return result(a, raw.emit, .{ bytes.ptr, n32(bytes.len) });
-}
-
-/// Broadcast a transaction (#65): the event {event: "broadcast", tx: <its CID, held>, beef?: <its
-/// Atomic BEEF>}, addressed to no one — the host's wiring carries it to the network. → the event
-/// record's CID. What became of it is the chain app's fact `chain/tx/<txid>`: `awaitName` it.
-pub fn broadcast(a: Allocator, tx: []const u8, beef: ?[]const u8) ![]u8 {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("event", .{ .string = "broadcast" });
-    try m.put("tx", cbor.cidv(tx));
-    if (beef) |b| try m.put("beef", .{ .bytes = b });
-    const bytes = try cbor.encode(a, m.value());
     return result(a, raw.emit, .{ bytes.ptr, n32(bytes.len) });
 }
 

@@ -1,30 +1,28 @@
-//! Our own chain tracker over facts (plan-facts-index step 4): headers are
-//! `bitcoin-block` blocks (the CID is the block hash); the best chain is the
-//! header facts `<app>/header/<height>` at or below the latest `<app>/tip`
-//! (facts.zig), anchored at the network's genesis header — a constant here,
-//! never an input: every header from any sender must chain back to it.
-//! A run of headers attaches BY HEIGHT (plan-facts-index step 3): the run
-//! names the height of its first header (`from`), or else follows the tip,
-//! and its first header's parent hash must be our header's at the height
-//! below. A header is accepted when its target is usable, its hash meets it,
-//! and it links so; a competing branch replaces ours when its work from the
-//! fork point is greater. "Is this block ours" is asked as "is our header at
-//! its height that hash" (`isAt`): no map by hash.
+//! The networks (bitcoin-sv v1.2.3 src/chainparams.cpp): each one's genesis header (the chain's
+//! anchor: block 0 is a fact like every header, written from this constant when a chain starts), its
+//! header rule (the pow limit, which bounds every header's target, CheckProofOfWork; the height the
+//! DAA is enforced from, daa.zig) and the heights its script rules activate at (bsvz
+//! `ActivationHeights`: the per-input flag word spv.zig verifies with).
 //!
-//! Not checked, by decision (#29 Q3, permanent): the difficulty adjustment
-//! rule (that `bits` is the one the chain requires), timestamps and
-//! versions. A peer can feed a low-difficulty branch; it only wins against
-//! ours if it carries more work.
+//! The DAA is enforced on mainnet only (the owner: "for mainnet"). Testnet's 20-minute rule (pow.cpp
+//! GetNextCashWorkRequired) makes a minimum-difficulty header valid whenever its own time is 20
+//! minutes past its parent's, and header times are not checked, so enforcing would not stop an easy
+//! header on our tip. Regtest does not retarget (fPowNoRetargeting). Below `daa_from` a header is taken
+//! only in a branch heavier than ours from the fork: the rule of the earlier eras (the 2016-block
+//! retarget, the EDA) is not built (plan-chain-headers.md B1).
 const std = @import("std");
+const bsvz = @import("bsvz");
 const hdr = @import("header.zig");
-const store_mod = @import("store.zig");
-const facts = @import("facts.zig");
 
-const Store = store_mod.Store;
+pub const Error = error{ BadTarget, BadPow, InvalidHeader };
 
-pub const Error = error{ Unconnected, BadLink, BadTarget, BadPow, InvalidHeader, BadRecord };
+pub const ActivationHeights = bsvz.script.context.ActivationHeights;
 
-/// The networks, by their genesis headers (the chain's anchor).
+/// A network's header rule: its pow limit, and the first height the DAA alone judges (0: not
+/// enforced).
+pub const Rule = struct { pow_limit: u256, daa_from: u32 };
+
+/// The networks, by their genesis headers.
 pub const Network = enum {
     main,
     @"test",
@@ -44,157 +42,51 @@ pub const Network = enum {
         _ = std.fmt.hexToBytes(&out, h) catch unreachable;
         return out;
     }
-};
 
-pub const Loaded = struct { height: u32, raw: [hdr.size]u8, hash: [32]u8 };
-
-/// The fact a header was stated as (plan-facts-index step 4): `<app>/header/<height>` {height, hash,
-/// header, root}.
-pub const HeaderFact = struct { height: u32, hash: [32]u8, header: []const u8, root: [32]u8 };
-
-pub const Chain = struct {
-    arena: std.mem.Allocator,
-    store: Store,
-    network: Network,
-    /// The chain app's name: its facts are under it.
-    app: []const u8 = "chain",
-
-    /// The latest `<app>/tip` {height, hash}, or null before any header run was taken.
-    pub fn tipFact(self: Chain) !?struct { height: u32, hash: [32]u8 } {
-        const v = (try self.store.latest(self.arena, try facts.tipName(self.arena, self.app))) orelse return null;
-        const h = std.math.cast(u32, v.getUint("height") orelse return error.BadRecord) orelse return error.BadRecord;
-        return .{ .height = h, .hash = hdr.fromHex(v.getText("hash") orelse return error.BadRecord) catch return error.BadRecord };
+    /// The network whose genesis header hashes to `hash`, or null: none of the three.
+    pub fn ofGenesis(hash: [32]u8) ?Network {
+        for ([_]Network{ .main, .@"test", .regtest }) |n| {
+            const g = n.genesis();
+            if (std.mem.eql(u8, &hdr.hash(&g), &hash)) return n;
+        }
+        return null;
     }
 
-    /// The best chain's tip height, or null before any header run was taken.
-    pub fn tip(self: Chain) !?u32 {
-        return if (try self.tipFact()) |t| t.height else null;
-    }
-
-    /// The latest header fact at `height` when that height is on our best chain (at or below the
-    /// tip: a fact above the tip, left by a heavier shorter branch, is not ours); null otherwise.
-    /// Height 0 has no fact (the genesis is the network's).
-    pub fn headerFact(self: Chain, height: u32) !?HeaderFact {
-        const t = (try self.tip()) orelse return null;
-        if (height > t) return null;
-        return self.headerFactAny(height);
-    }
-
-    /// The latest header fact at `height`, whatever the tip.
-    pub fn headerFactAny(self: Chain, height: u32) !?HeaderFact {
-        const v = (try self.store.latest(self.arena, try facts.headerName(self.arena, self.app, height))) orelse return null;
-        return .{
-            .height = height,
-            .hash = hdr.fromHex(v.getText("hash") orelse return error.BadRecord) catch return error.BadRecord,
-            .header = v.getCid("header") orelse return error.BadRecord,
-            .root = hdr.fromHex(v.getText("root") orelse return error.BadRecord) catch return error.BadRecord,
+    /// The header rule: pow limits chainparams.cpp:1047-1048 (main), 1343-1344 (test), 1471-1472
+    /// (regtest); mainnet's daaHeight 504031 (:1068): the DAA alone from the next height.
+    pub fn rule(n: Network) Rule {
+        return switch (n) {
+            .main => .{ .pow_limit = limit("00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), .daa_from = 504_032 },
+            .@"test" => .{ .pow_limit = limit("00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), .daa_from = 0 },
+            .regtest => .{ .pow_limit = limit("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), .daa_from = 0 },
         };
     }
 
-    pub fn at(self: Chain, height: u32) !?Loaded {
-        if (height == 0) {
-            const g = self.network.genesis();
-            return .{ .height = 0, .raw = g, .hash = hdr.hash(&g) };
-        }
-        const f = (try self.headerFact(height)) orelse return null;
-        const raw = try self.store.get(self.arena, f.header);
-        if (raw.len != hdr.size) return error.BadRecord;
-        const r: [hdr.size]u8 = raw[0..hdr.size].*;
-        return .{ .height = height, .raw = r, .hash = hdr.hash(&r) };
+    /// The script rules' activation heights (bsvz, as go-sdk's scriptflag): regtest has every rule
+    /// from the first block (the zero heights, as go-sdk's spv.WithActivationHeights with the zero value).
+    pub fn heights(n: Network) ActivationHeights {
+        return switch (n) {
+            .main => ActivationHeights.mainnet,
+            .@"test" => ActivationHeights.testnet,
+            .regtest => std.mem.zeroes(ActivationHeights),
+        };
     }
 
-    /// Whether our best chain's header at `height` is the block `hash`.
-    pub fn isAt(self: Chain, height: u32, hash: [32]u8) !bool {
-        if (height == 0) return std.mem.eql(u8, &hdr.hash(&self.network.genesis()), &hash);
-        const f = (try self.headerFact(height)) orelse return false;
-        return std.mem.eql(u8, &f.hash, &hash);
-    }
-
-    /// The merkle root of the best-chain header at a height: the chain
-    /// tracker's one question (go-sdk ChainTracker.IsValidRootForHeight).
-    pub fn rootAt(self: Chain, height: u32) !?[32]u8 {
-        if (height == 0) return (try hdr.Header.parse(&self.network.genesis())).merkle_root;
-        const f = (try self.headerFact(height)) orelse return null;
-        return f.root;
-    }
-
-    pub const AddResult = struct { added: u32 = 0, replaced: u32 = 0, known: u32 = 0, ignored: u32 = 0, tip: u32 = 0 };
-
-    /// What a run comes to, nothing written (the caller states what is taken as facts): `res` (known, ignored: not heavier than ours),
-    /// and when something is taken, the height it is taken from (`start`) and how many (`take`, the
-    /// last `take` of `run`). `old_tip`: our tip (0 with nothing held: no header is removed).
-    pub const Plan = struct { res: AddResult, start: u32 = 0, take: u32 = 0, old_tip: u32 = 0, run: []const [hdr.size]u8 = &.{} };
-
-    pub fn check(self: Chain, raws: []const []const u8, from: ?u32) !Plan {
-        var res = AddResult{};
-        const held = try self.tip();
-        const old_tip = held orelse 0;
-        res.tip = old_tip;
-        if (raws.len == 0) return .{ .res = res, .old_tip = old_tip };
-        const batch = try self.arena.alloc([hdr.size]u8, raws.len);
-        for (raws, batch) |r, *b| {
-            if (r.len != hdr.size) return error.InvalidHeader;
-            b.* = r[0..hdr.size].*;
-            try checkHeader(b);
-        }
-        for (batch[1..], 0..) |*b, i| {
-            const h = try hdr.Header.parse(b);
-            if (!std.mem.eql(u8, &h.prev_hash, &hdr.hash(&batch[i]))) return error.BadLink;
-        }
-        // A batch may start at genesis itself (height 0): that one is known.
-        var first_height: ?u32 = from;
-        var b0: usize = 0;
-        const g = self.network.genesis();
-        if (std.mem.eql(u8, &batch[0], &g)) {
-            if (from != null and from.? != 0) return error.Unconnected;
-            res.known += 1;
-            b0 = 1;
-            first_height = 1;
-            if (batch.len == 1) return .{ .res = res, .old_tip = old_tip };
-        }
-        const run = batch[b0..];
-        // Where it attaches: the height below its first header, which must be ours and its parent.
-        const at0: u32 = first_height orelse old_tip + 1;
-        if (at0 == 0 or at0 > old_tip + 1) return error.Unconnected;
-        const parent = (try self.hashAt(at0 - 1)) orelse return error.Unconnected;
-        if (!std.mem.eql(u8, &(try hdr.Header.parse(&run[0])).prev_hash, &parent)) return error.Unconnected;
-        // Skip the headers we already hold.
-        var i: usize = 0;
-        while (i < run.len) : (i += 1) {
-            const have = (try self.at(at0 + @as(u32, @intCast(i)))) orelse break;
-            if (!std.mem.eql(u8, &have.hash, &hdr.hash(&run[i]))) break;
-            res.known += 1;
-        }
-        if (i == run.len) return .{ .res = res, .old_tip = old_tip };
-        const start = at0 + @as(u32, @intCast(i));
-        var new_work: u256 = 0;
-        for (run[i..]) |*b| new_work +|= hdr.work(hdr.target((try hdr.Header.parse(b)).bits).?);
-        var old_work: u256 = 0;
-        if (held != null) {
-            var h: u32 = start;
-            while (h <= old_tip) : (h += 1) {
-                const have = (try self.at(h)) orelse break;
-                old_work +|= hdr.work(hdr.target((try hdr.Header.parse(&have.raw)).bits) orelse 0);
-            }
-        }
-        if (new_work <= old_work) {
-            res.ignored = @intCast(run.len - i);
-            return .{ .res = res, .old_tip = old_tip };
-        }
-        return .{ .res = res, .start = start, .take = @intCast(run.len - i), .old_tip = if (held != null) old_tip else 0, .run = run };
-    }
-
-    /// Our header's hash at a height; with nothing held, the network's genesis at 0.
-    fn hashAt(self: Chain, height: u32) !?[32]u8 {
-        if (height == 0) return hdr.hash(&self.network.genesis());
-        const f = (try self.headerFact(height)) orelse return null;
-        return f.hash;
+    /// A header on its own: a usable target within the network's pow limit, and proof of work.
+    pub fn checkHeader(n: Network, raw: *const [hdr.size]u8) Error!void {
+        return checkHeaderWith(n.rule().pow_limit, raw);
     }
 };
 
-/// A header on its own: usable target, proof of work.
-pub fn checkHeader(raw: *const [hdr.size]u8) Error!void {
+fn limit(comptime hex: []const u8) u256 {
+    return std.fmt.parseInt(u256, hex, 16) catch unreachable;
+}
+
+/// A header on its own against a pow limit: its target usable and at most the limit, its hash at
+/// most the target.
+pub fn checkHeaderWith(pow_limit: u256, raw: *const [hdr.size]u8) Error!void {
     const h = hdr.Header.parse(raw) catch return error.InvalidHeader;
-    _ = hdr.target(h.bits) orelse return error.BadTarget;
-    if (!hdr.powOk(raw)) return error.BadPow;
+    const t = hdr.target(h.bits) orelse return error.BadTarget;
+    if (t > pow_limit) return error.BadTarget;
+    if (hdr.hashValue(hdr.hash(raw)) > t) return error.BadPow;
 }

@@ -140,18 +140,16 @@ test "vectors: BEEF parse, serialize, validity (go-sdk, @bsv/sdk)" {
         // Serialize keeps the writer's order: byte for byte.
         try std.testing.expectEqualSlices(u8, raw, try beef.serialize(a, b));
         try std.testing.expect(beef.parentsFirst(b));
-        try std.testing.expectEqual(boolean(c, "valid"), try lib.spv.structurallyValid(a, b, false));
-        try std.testing.expectEqual(boolean(c, "validTxidOnly"), try lib.spv.structurallyValid(a, b, true));
         // go-sdk's reserialization (its own order) holds the same content and is parents-first.
         const re = try beef.parse(a, try unhex(a, str(c, "reserialized")));
         try checkBeefContentLoose(a, c, re);
         try std.testing.expect(beef.parentsFirst(re));
         counts.beef += 1;
     }
+    // Damaged BEEFs (go-sdk's IsValid false) still parse: validity is the chain module's check, against
+    // our chain (spv.zig; go-sdk's structure-only IsValid, `structurallyValid`, had no caller and went).
     for (arr(v, "damaged")) |d| {
-        const b = try beef.parse(a, try unhex(a, str(d, "hex")));
-        try std.testing.expectEqual(boolean(d, "valid"), try lib.spv.structurallyValid(a, b, false));
-        try std.testing.expectEqual(boolean(d, "validTxidOnly"), try lib.spv.structurallyValid(a, b, true));
+        _ = try beef.parse(a, try unhex(a, str(d, "hex")));
         counts.beef += 1;
     }
     for (arr(v, "malformed")) |m| {
@@ -222,12 +220,12 @@ test "merkle nodes: every vector path's nodes stored; each leaf's BUMP rebuilt f
         defer ms.deinit();
         const p = try bsvz.spv.MerklePath.parse(a, try unhex(a, str(c, "hex")));
         const rev = try lib.merkle.reveal(a, p);
-        try lib.merkle.putNodes(ms.store(), rev.nodes);
+        try putNodes(ms.store(), rev.nodes);
         for (arr(c, "leaves")) |l| {
             const txid = try hdr.fromHex(str(l, "txid"));
             try std.testing.expectEqualStrings(str(l, "root"), &hdr.toHex(rev.root));
             const pos = lib.merkle.positionIn(p, txid) orelse return error.NotInPath;
-            const rebuilt = (try lib.merkle.pathFor(a, ms.store(), rev.root, p.block_height, txid, pos)) orelse return error.NotRebuilt;
+            const rebuilt = (try lib.read.pathFor(a, ms.getter(), rev.root, p.block_height, txid, pos)) orelse return error.NotRebuilt;
             try std.testing.expectEqual(p.block_height, rebuilt.block_height);
             try std.testing.expectEqualSlices(u8, &rev.root, &(beef.rootFor(a, rebuilt, txid) orelse return error.NoRoot));
             counts.path += 1;
@@ -288,7 +286,7 @@ test "merkle nodes: three transactions of one regtest block, proven by separate 
         for (ord) |k| {
             const rev = try lib.merkle.reveal(a, bumps[k]);
             try std.testing.expectEqualSlices(u8, &root, &rev.root);
-            try lib.merkle.putNodes(ms.store(), rev.nodes);
+            try putNodes(ms.store(), rev.nodes);
         }
         const nodes = try merkleBlocks(a, &ms);
         if (first_nodes) |f| {
@@ -302,12 +300,12 @@ test "merkle nodes: three transactions of one regtest block, proven by separate 
             const pos = lib.merkle.positionIn(b, leaves[@intCast(i)]).?;
             try std.testing.expectEqual(lib.merkle.Position{ .depth = 3, .offset = i }, pos);
             var cs = CountingStore{ .inner = ms.store() };
-            const got = (try lib.merkle.pathFor(a, cs.store(), root, 1002, leaves[@intCast(i)], pos)).?;
+            const got = (try lib.read.pathFor(a, cs.blocks(), root, 1002, leaves[@intCast(i)], pos)).?;
             try std.testing.expectEqual(tree.len - 1, cs.reads);
             try std.testing.expectEqualStrings(try hexOf(a, try b.bytes(a)), try hexOf(a, try got.bytes(a)));
             try std.testing.expectEqualSlices(u8, &root, &beef.rootFor(a, got, leaves[@intCast(i)]).?);
             // Another position is not this transaction's: the descent ends elsewhere (or at a node not held).
-            try std.testing.expect((try lib.merkle.pathFor(a, ms.store(), root, 1002, leaves[@intCast(i)], .{ .depth = 3, .offset = i ^ 2 })) == null);
+            try std.testing.expect((try lib.read.pathFor(a, ms.getter(), root, 1002, leaves[@intCast(i)], .{ .depth = 3, .offset = i ^ 2 })) == null);
         }
     }
     // Only the paths to the three: the root, the level below it, and the nodes above the three leaves.
@@ -399,7 +397,7 @@ test "vectors: headers — fields, hash, target, work, PoW, links (go-sdk, go-ch
         const h = try hdr.Header.parse(raw);
         const links = std.mem.eql(u8, &h.prev_hash, &hdr.hash(run.items[0][0..80]));
         try std.testing.expectEqual(boolean(t, "prevHashLinks"), links);
-        if (!boolean(c, "powOk")) try std.testing.expectError(error.BadPow, lib.chain.checkHeader(raw[0..80]));
+        if (!boolean(c, "powOk")) try std.testing.expectError(error.BadPow, lib.chain.checkHeaderWith(std.math.maxInt(u256), raw[0..80]));
         counts.header += 1;
     }
     counts.header += 1;
@@ -725,7 +723,26 @@ const CountingStore = struct {
         self.puts += 1;
         return self.inner.putBlock(cid, bytes);
     }
+    /// Its blocks as a getter (read.zig), each read counted.
+    fn blocks(self: *CountingStore) lib.read.Blocks {
+        return .{ .ptr = self, .getFn = struct {
+            fn f(ptr: *anyopaque, arena: std.mem.Allocator, cid: []const u8) anyerror!?[]const u8 {
+                const cs: *CountingStore = @ptrCast(@alignCast(ptr));
+                cs.reads += 1;
+                return cs.inner.tryGet(arena, cid);
+            }
+        }.f };
+    }
 };
+
+/// The nodes a path reveals, put (hash-checked by the store) and kept.
+fn putNodes(s: lib.store.Store, nodes: []const lib.merkle.Node) !void {
+    for (nodes) |n| {
+        const c = lib.merkle.nodeCid(n.hash);
+        try s.putBlock(&c, &n.bytes);
+        try s.keep(&c);
+    }
+}
 
 test "zz: vector counts" {
     std.debug.print("\nvectors passed: tx {d} (fees {d}), beef {d}, merkle {d}, headers {d}, brc29 {d}, wire {d}, signing {d}, chronicle {d}\n", .{ counts.tx, counts.fee, counts.beef, counts.path, counts.header, counts.brc29, counts.wire, counts.sign, counts.chronicle });
@@ -740,16 +757,16 @@ fn putTree(s: lib.store.Store, tree: []const []const [32]u8) !void {
         while (i < cur.len) : (i += 2) {
             const l = cur[i];
             const r = if (i + 1 < cur.len) cur[i + 1] else l;
-            try lib.merkle.putNodes(s, &.{.{ .hash = tree[k + 1][i / 2], .bytes = l ++ r }});
+            try putNodes(s, &.{.{ .hash = tree[k + 1][i / 2], .bytes = l ++ r }});
         }
     }
 }
 
 /// The BUMP the accumulators made before: the one-leaf paths, `combine`d in `order`, txids flagged.
-fn combined(a: std.mem.Allocator, s: lib.store.Store, root: [32]u8, height: u32, leaves: []const lib.merkle.Leaf, order: []const usize) ![]const u8 {
+fn combined(a: std.mem.Allocator, s: lib.read.Blocks, root: [32]u8, height: u32, leaves: []const lib.merkle.Leaf, order: []const usize) ![]const u8 {
     var acc: ?bsvz.spv.MerklePath = null;
     for (order) |k| {
-        const p = (try lib.merkle.pathFor(a, s, root, height, leaves[k].txid, leaves[k].pos)).?;
+        const p = (try lib.read.pathFor(a, s, root, height, leaves[k].txid, leaves[k].pos)).?;
         if (acc) |*q| try q.combine(&p, a) else acc = p;
     }
     for (acc.?.path[0]) |*l| if (l.hash) |h| for (leaves) |x| if (std.mem.eql(u8, &h.bytes, &x.txid)) {
@@ -781,7 +798,7 @@ fn eachOrder(a: std.mem.Allocator, k: usize, ctx: anytype, comptime f: fn (@Type
 
 const Orders = struct {
     a: std.mem.Allocator,
-    s: lib.store.Store,
+    s: lib.read.Blocks,
     root: [32]u8,
     leaves: []const lib.merkle.Leaf,
     first: ?[]const u8 = null,
@@ -843,8 +860,8 @@ test "pathsFor: one BUMP for several transactions of a block, selected in one de
         defer b.ms.deinit();
         var picks: std.ArrayList(lib.merkle.Leaf) = .empty;
         for (c.picks) |i| try picks.append(a, b.leaf(i));
-        const got = (try lib.merkle.pathsFor(a, b.ms.store(), b.root(), 1, picks.items)).?;
-        var o = Orders{ .a = a, .s = b.ms.store(), .root = b.root(), .leaves = picks.items };
+        const got = (try lib.read.pathsFor(a, b.ms.getter(), b.root(), 1, picks.items)).?;
+        var o = Orders{ .a = a, .s = b.ms.getter(), .root = b.root(), .leaves = picks.items };
         // Where combine's bytes depend on the order (1, 4, 6 of seven: the level-1 sibling of 1's
         // pair comes back when 1's path is merged last), ours are those of one of the orders;
         // elsewhere those of every order.
@@ -853,7 +870,7 @@ test "pathsFor: one BUMP for several transactions of a block, selected in one de
         if (o.same) try std.testing.expectEqualStrings(try hexOf(a, o.first.?), try hexOf(a, o.ours.?)) else try std.testing.expect(o.matched);
         for (picks.items) |l| try std.testing.expectEqualSlices(u8, &b.root(), &beef.rootFor(a, got, l.txid).?);
         if (c.picks.len == 1) try std.testing.expectEqualStrings(
-            try hexOf(a, try (try lib.merkle.pathFor(a, b.ms.store(), b.root(), 1, picks.items[0].txid, picks.items[0].pos)).?.bytes(a)),
+            try hexOf(a, try (try lib.read.pathFor(a, b.ms.getter(), b.root(), 1, picks.items[0].txid, picks.items[0].pos)).?.bytes(a)),
             try hexOf(a, try got.bytes(a)),
         );
     }
@@ -871,11 +888,11 @@ test "pathsFor: one BUMP for several transactions of a block, selected in one de
             const k = 1 + rnd.uintLessThan(usize, @min(size, 5));
             var picks: std.ArrayList(lib.merkle.Leaf) = .empty;
             for (0..k) |_| try picks.append(a, b.leaf(rnd.uintLessThan(usize, size)));
-            const got = (try lib.merkle.pathsFor(a, b.ms.store(), b.root(), 1, picks.items)).?;
+            const got = (try lib.read.pathsFor(a, b.ms.getter(), b.root(), 1, picks.items)).?;
             for (picks.items) |l| try std.testing.expectEqualSlices(u8, &b.root(), &beef.rootFor(a, got, l.txid).?);
             const back = try bsvz.spv.MerklePath.parse(a, try got.bytes(a));
             try std.testing.expectEqualSlices(u8, try got.bytes(a), try back.bytes(a));
-            var o = Orders{ .a = a, .s = b.ms.store(), .root = b.root(), .leaves = picks.items };
+            var o = Orders{ .a = a, .s = b.ms.getter(), .root = b.root(), .leaves = picks.items };
             try eachOrder(a, k, &o, Orders.one);
             if (o.same) {
                 same_orders += 1;
@@ -891,22 +908,22 @@ test "pathsFor: one BUMP for several transactions of a block, selected in one de
         var b = try Block.init(a, 7);
         defer b.ms.deinit();
         var cs = CountingStore{ .inner = b.ms.store() };
-        _ = (try lib.merkle.pathsFor(a, cs.store(), b.root(), 1, &.{ b.leaf(1), b.leaf(4), b.leaf(6) })).?;
+        _ = (try lib.read.pathsFor(a, cs.blocks(), b.root(), 1, &.{ b.leaf(1), b.leaf(4), b.leaf(6) })).?;
         try std.testing.expectEqual(@as(usize, 6), cs.reads);
         // Null: a leaf at another txid's position, the duplicate right as a leaf, a node not held,
         // leaves of different depths.
         var wrong = b.leaf(1);
         wrong.pos.offset = 2;
-        try std.testing.expect((try lib.merkle.pathsFor(a, b.ms.store(), b.root(), 1, &.{ b.leaf(4), wrong })) == null);
+        try std.testing.expect((try lib.read.pathsFor(a, b.ms.getter(), b.root(), 1, &.{ b.leaf(4), wrong })) == null);
         var dup = b.leaf(6);
         dup.pos.offset = 7;
-        try std.testing.expect((try lib.merkle.pathsFor(a, b.ms.store(), b.root(), 1, &.{dup})) == null);
+        try std.testing.expect((try lib.read.pathsFor(a, b.ms.getter(), b.root(), 1, &.{dup})) == null);
         var deep = b.leaf(4);
         deep.pos.depth = 4;
-        try std.testing.expect((try lib.merkle.pathsFor(a, b.ms.store(), b.root(), 1, &.{ b.leaf(1), deep })) == null);
+        try std.testing.expect((try lib.read.pathsFor(a, b.ms.getter(), b.root(), 1, &.{ b.leaf(1), deep })) == null);
         var empty = lib.store.MemStore.init(std.testing.allocator);
         defer empty.deinit();
-        try std.testing.expect((try lib.merkle.pathsFor(a, empty.store(), b.root(), 1, &.{ b.leaf(1), b.leaf(4) })) == null);
+        try std.testing.expect((try lib.read.pathsFor(a, empty.getter(), b.root(), 1, &.{ b.leaf(1), b.leaf(4) })) == null);
     }
 }
 
@@ -924,10 +941,10 @@ test "pathsFor: K leaves of one block — the one descent against the one-leaf p
         for (order, 0..) |*o, i| o.* = i;
         var old = CountingStore{ .inner = b.ms.store() };
         const t0 = std.Io.Timestamp.now(io, .awake);
-        _ = try combined(a, old.store(), b.root(), 1, picks.items, order);
+        _ = try combined(a, old.blocks(), b.root(), 1, picks.items, order);
         const t1 = std.Io.Timestamp.now(io, .awake);
         var new = CountingStore{ .inner = b.ms.store() };
-        _ = (try lib.merkle.pathsFor(a, new.store(), b.root(), 1, picks.items)).?;
+        _ = (try lib.read.pathsFor(a, new.blocks(), b.root(), 1, picks.items)).?;
         const t2 = std.Io.Timestamp.now(io, .awake);
         std.debug.print("pathsFor bench K={d}: combine {d} us, {d} reads; pathsFor {d} us, {d} reads\n", .{ k, @divTrunc(t0.durationTo(t1).nanoseconds, 1000), old.reads, @divTrunc(t1.durationTo(t2).nanoseconds, 1000), new.reads });
         try std.testing.expect(new.reads <= old.reads);

@@ -2,26 +2,43 @@
 //! the merkle root of our best-chain header at its height; every transaction
 //! must be in a BUMP (proven), or be a transaction we already hold, or have all
 //! its inputs' sources proven or valid before it, with every input's script
-//! verified (bsvz's interpreter). A txid-only entry is accepted only for a
-//! transaction we already hold; a raw copy of one we hold is treated the same
-//! (its scripts are not run again: it was checked when it entered).
+//! verified (bsvz's interpreter) under the node's flag word for that input
+//! (bsvz `ActivationHeights.blockValidationWord`: the era of the block the
+//! spend would be mined in, the tip's next, and of the coin it spends, its
+//! source's proven height). A txid-only entry is accepted only for a
+//! transaction we already hold (and is not dead); a raw copy of one we hold is
+//! treated the same (its scripts are not run again: it was checked when it
+//! entered), as is one whose scripts this host's module passed lately
+//! (`validated`: a skip, never a fact).
 const std = @import("std");
 const bsvz = @import("bsvz");
 const beef_mod = @import("beef.zig");
 
 pub const Error = error{ UnknownHeader, RootMismatch, NotInBump, MissingInput, UnknownTxidOnly, ScriptFailed, NotParentsFirst, OutOfMemory };
 
-/// What SPV asks of the wallet: a header's merkle root, and a transaction we hold (one that entered
-/// through this verifier — never merely bytes the store has for the hash).
+/// What SPV asks of the chain: a header's merkle root, a transaction we hold (one that entered
+/// through this verifier and is not dead — never merely bytes the store has for the hash), where a held
+/// transaction is proven (the coin height of its outputs), whether its scripts passed lately; and the
+/// network's activation heights and the height a spend would be mined at (the tip's next).
 pub const Context = struct {
     ptr: *anyopaque,
     rootAtFn: *const fn (ptr: *anyopaque, height: u32) anyerror!?[32]u8,
     knownRawFn: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, txid: [32]u8) anyerror!?[]const u8,
+    /// A held transaction's proven height on our best chain; null: not proven (its outputs unmined).
+    coinHeightFn: *const fn (ptr: *anyopaque, txid: [32]u8) anyerror!?u32,
+    /// Whether this host's module passed the transaction's scripts lately (null: never).
+    validatedFn: ?*const fn (ptr: *anyopaque, txid: [32]u8) anyerror!bool = null,
+    heights: ActivationHeights,
+    spend_height: u32,
 };
+
+pub const ActivationHeights = bsvz.script.context.ActivationHeights;
 
 pub const Result = struct {
     /// Per entry (the order of the BEEF given): proven by a BUMP checked against our header.
     proven: []bool,
+    /// The transactions whose scripts were run here and passed.
+    verified: []const [32]u8,
 };
 
 /// The verifier's calls in this process, counted (skein next: a test confirms a BEEF the chain app's
@@ -63,6 +80,7 @@ pub fn verify(arena: std.mem.Allocator, given: beef_mod.Beef, ctx: Context) !Res
 
     const proven = try arena.alloc(bool, b.entries.len);
     @memset(proven, false);
+    var verified: std.ArrayList([32]u8) = .empty;
     for (b.entries, ord) |e, i| {
         switch (e.format) {
             .txid_only => {
@@ -83,82 +101,48 @@ pub fn verify(arena: std.mem.Allocator, given: beef_mod.Beef, ctx: Context) !Res
                 if ((try ctx.knownRawFn(ctx.ptr, arena, e.txid)) != null) continue;
             },
         }
-        // Unproven and not held: every input's source is earlier in the BEEF or ours, and its script verifies.
+        // Unproven and not held: every input's source is earlier in the BEEF or ours, and its script
+        // verifies (unless this host's module passed them lately).
         const tx = e.tx.?;
-        for (tx.inputs, 0..) |in, k| {
+        const srcs = try arena.alloc(bsvz.transaction.Output, tx.inputs.len);
+        const coins = try arena.alloc(u32, tx.inputs.len);
+        for (tx.inputs, srcs, coins) |in, *src_out, *coin| {
             const src_txid = in.previous_outpoint.txid.bytes;
-            const src_raw = if (b.find(src_txid)) |s| (s.raw orelse (try ctx.knownRawFn(ctx.ptr, arena, src_txid)) orelse return error.MissingInput) else (try ctx.knownRawFn(ctx.ptr, arena, src_txid)) orelse return error.MissingInput;
+            const at = b.indexOf(src_txid);
+            const src_raw = if (at) |j| (b.entries[j].raw orelse (try ctx.knownRawFn(ctx.ptr, arena, src_txid)) orelse return error.MissingInput) else (try ctx.knownRawFn(ctx.ptr, arena, src_txid)) orelse return error.MissingInput;
             const src = bsvz.transaction.Transaction.parse(arena, src_raw) catch return error.MissingInput;
             if (in.previous_outpoint.index >= src.outputs.len) return error.MissingInput;
+            src_out.* = src.outputs[in.previous_outpoint.index];
+            // The coin's height: its BUMP's in the BEEF, else where we hold it proven, else unmined.
+            coin.* = ActivationHeights.unmined;
+            if (at) |j| if (proven[ord[j]]) {
+                coin.* = provenHeight(b, b.entries[j]) orelse ActivationHeights.unmined;
+            };
+            if (coin.* == ActivationHeights.unmined) coin.* = (try ctx.coinHeightFn(ctx.ptr, src_txid)) orelse ActivationHeights.unmined;
+        }
+        if (ctx.validatedFn) |f| if (try f(ctx.ptr, e.txid)) continue;
+        for (tx.inputs, srcs, coins, 0..) |in, src_out, coin, k| {
             const ok = bsvz.script.interpreter.verifyPrevout(.{
                 .allocator = arena,
                 .tx = &tx,
                 .input_index = k,
-                .previous_output = src.outputs[in.previous_outpoint.index],
+                .previous_output = src_out,
                 .unlocking_script = in.unlocking_script,
+                .flags = ctx.heights.blockValidationFlags(coin, ctx.spend_height),
             }) catch false;
             if (!ok) return error.ScriptFailed;
         }
+        try verified.append(arena, e.txid);
     }
-    return .{ .proven = proven };
+    return .{ .proven = proven, .verified = verified.items };
 }
 
-/// go-sdk's Beef.IsValid: structure only, no headers, no scripts. Every
-/// transaction is in its BUMP or has all its inputs' sources valid in the
-/// BEEF; txid-only entries count only when allowed and a BUMP holds them;
-/// BUMPs at the same height agree on the root.
-pub fn structurallyValid(arena: std.mem.Allocator, b: beef_mod.Beef, allow_txid_only: bool) !bool {
-    var roots = std.AutoHashMapUnmanaged(u32, [32]u8).empty;
-    for (b.bumps) |p| {
-        if (p.path.len == 0) return false;
-        for (p.path[0]) |leaf| {
-            if (!(leaf.txid orelse false)) continue;
-            const h = leaf.hash orelse return false;
-            const r = beef_mod.rootFor(arena, p, h.bytes) orelse return false;
-            const gop = try roots.getOrPut(arena, p.block_height);
-            if (gop.found_existing and !std.mem.eql(u8, gop.value_ptr, &r)) return false;
-            gop.value_ptr.* = r;
-        }
-    }
-    const valid = try arena.alloc(bool, b.entries.len);
-    for (b.entries, valid) |e, *v| {
-        v.* = false;
-        switch (e.format) {
-            .txid_only => {
-                if (!allow_txid_only) return false;
-                for (b.bumps) |p| v.* = v.* or (beef_mod.bumpHas(p, e.txid) and pathFlags(p, e.txid));
-            },
-            .raw_with_bump => {
-                if (!beef_mod.bumpHas(b.bumps[e.bump.?], e.txid)) return false;
-                v.* = true;
-            },
-            .raw => for (b.bumps) |p| {
-                v.* = v.* or (beef_mod.bumpHas(p, e.txid) and pathFlags(p, e.txid));
-            },
-        }
-    }
-    // The rest by fixpoint: valid when every input's source is in the BEEF and valid.
-    var progress = true;
-    while (progress) {
-        progress = false;
-        for (b.entries, valid) |e, *v| {
-            if (v.* or e.tx == null) continue;
-            var all = true;
-            for (e.tx.?.inputs) |in| {
-                const j = b.indexOf(in.previous_outpoint.txid.bytes) orelse {
-                    all = false;
-                    break;
-                };
-                all = all and valid[j];
-            }
-            if (all) {
-                v.* = true;
-                progress = true;
-            }
-        }
-    }
-    for (valid) |v| if (!v) return false;
-    return true;
+/// The height of the BUMP proving an entry the BEEF proves (its marked BUMP, else the first that flags
+/// it).
+fn provenHeight(b: beef_mod.Beef, e: beef_mod.Entry) ?u32 {
+    if (e.bump) |i| return b.bumps[i].block_height;
+    for (b.bumps) |p| if (beef_mod.bumpHas(p, e.txid) and pathFlags(p, e.txid)) return p.block_height;
+    return null;
 }
 
 /// Whether the BUMP flags this txid as a transaction (not just a sibling hash).

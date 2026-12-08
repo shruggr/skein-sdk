@@ -1,7 +1,6 @@
-//! The chain module's codecs over an in-memory store: the BEEF envelope and pointer record
-//! (`record`), SPV over held transactions (`spv`), the watched names (`facts`). (The chain
-//! app's state engine, `state.zig`, is gone with the kernel's relationship table: the chain is
-//! the host's service.)
+//! The chain library's codecs over an in-memory store: the BEEF envelope and pointer record
+//! (`record`), SPV over held transactions (`spv`); the chain module's tests (module_test.zig, over
+//! a test host: test_host.zig).
 const std = @import("std");
 const bsvz = @import("bsvz");
 const lib = @import("src/lib.zig");
@@ -11,6 +10,7 @@ const beef = lib.beef;
 
 test {
     std.testing.refAllDecls(lib);
+    _ = @import("module_test.zig");
 }
 
 /// A BUMP for a block holding one transaction: its root is the txid.
@@ -84,53 +84,15 @@ fn beefOf(a: std.mem.Allocator, proven: []const struct { Tx, u32 }, rest: []cons
     return beef.serialize(a, .{ .version = beef.V2, .atomic = entries.items[entries.items.len - 1].txid, .bumps = bumps.items, .entries = entries.items });
 }
 
-/// The envelope the door would put for `bytes` (skein kernel-zig/src/beef.zig `envelope`), its
-/// pointer record and blocks put: each transaction under its txid, each BUMP's bytes as a raw block.
+/// The envelope the transaction check puts for `bytes`, its pointer record and the transactions put
+/// (each under its txid; each BUMP inline in the record).
 fn envelopeOf(a: std.mem.Allocator, s: lib.store.Store, bytes: []const u8) !lib.cbor.Value {
-    const cbor = lib.cbor;
     const b = try beef.parse(a, bytes);
-    const txs = try a.alloc(cbor.Value, b.entries.len);
-    const marks = try a.alloc(cbor.Value, b.entries.len);
-    for (b.entries, txs, marks) |e, *t, *m| {
-        const c = try a.dupe(u8, &lib.store.hashCid(.tx, e.txid));
-        if (e.raw) |r| try s.putBlock(c, r);
-        t.* = .{ .cid = c };
-        m.* = switch (e.format) {
-            .txid_only => .{ .text = "txid" },
-            .raw_with_bump => .{ .uint = e.bump.? },
-            .raw => .null,
-        };
-    }
-    const bumps = try a.alloc(cbor.Value, b.bumps.len);
-    for (b.bumps, bumps) |*p, *v| {
-        const pb = try p.bytes(a);
-        var d: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(pb, &d, .{});
-        const c = try a.dupe(u8, &([_]u8{ 0x01, 0x55, 0x12, 0x20 } ++ d));
-        try s.putBlock(c, pb);
-        v.* = .{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "height", .value = .{ .uint = p.block_height } },
-            .{ .key = "path", .value = .{ .cid = c } },
-            .{ .key = "block", .value = .null },
-            .{ .key = "proves", .value = .{ .array = &.{} } },
-        }) };
-    }
-    const rc = try s.putValue(a, .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "kind", .value = .{ .text = "beef" } },
-        .{ .key = "version", .value = .{ .uint = if (b.version == beef.V1) 1 else 2 } },
-        .{ .key = "txs", .value = .{ .array = txs } },
-        .{ .key = "marks", .value = .{ .array = marks } },
-        .{ .key = "bumps", .value = .{ .array = bumps } },
-    }) });
-    const form = b.formOf();
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, &.{
-        .{ .key = "form", .value = .{ .text = @tagName(form) } },
-        .{ .key = "beef", .value = .{ .cid = rc } },
-    });
-    if (form != .beef) try es.append(a, .{ .key = "subject", .value = .{ .cid = try a.dupe(u8, &lib.store.hashCid(.tx, b.atomic.?)) } });
-    if (b.vout) |o| try es.append(a, .{ .key = "vout", .value = .{ .uint = o } });
-    return .{ .map = es.items };
+    for (b.entries) |e| if (e.raw) |r| try s.putBlock(&lib.store.hashCid(.tx, e.txid), r);
+    const checked = try a.alloc(lib.record.Checked, b.bumps.len);
+    for (b.bumps, checked) |p, *c| c.* = .{ .block = null, .proves = &.{}, .root = (try lib.merkle.reveal(a, p)).root };
+    const rc = try s.putValue(a, try lib.record.pointerRecord(a, b, checked));
+    return lib.record.envelope(a, b, rc);
 }
 
 test "record: wireOf gives back the exact bytes of every form (V2 Atomic, V1, Outpoint, V2 with a txid-only entry, Subject)" {
@@ -140,6 +102,7 @@ test "record: wireOf gives back the exact bytes of every form (V2 Atomic, V1, Ou
     var ms = lib.store.MemStore.init(std.testing.allocator);
     defer ms.deinit();
     const s = ms.store();
+    const g = ms.getter();
     const fund = try funding(a, 2);
     const child = try spend(a, &fund.tx, 0, 9_000);
     const atomic = try beefOf(a, &.{.{ fund, 1 }}, &.{child});
@@ -158,8 +121,8 @@ test "record: wireOf gives back the exact bytes of every form (V2 Atomic, V1, Ou
     subject.form = .subject;
     for ([_][]const u8{ atomic, try beef.serialize(a, v1), try beef.serialize(a, outpoint), try beef.serialize(a, txid_only), try beef.serialize(a, subject) }) |wire| {
         const env = try envelopeOf(a, s, wire);
-        try std.testing.expectEqualSlices(u8, wire, try lib.record.wireOf(a, s, env));
-        const got = try lib.record.parsed(a, s, env);
+        try std.testing.expectEqualSlices(u8, wire, try lib.record.wireOf(a, g, env));
+        const got = try lib.record.parsed(a, g, env);
         try std.testing.expectEqualSlices(u8, &child.txid, &got.subject().?);
         const e = lib.record.envelopeOf(env).?;
         try std.testing.expectEqualSlices(u8, &child.txid, &lib.record.subjectOf(e, try s.getValue(a, e.beef)).?);
@@ -171,9 +134,9 @@ test "record: wireOf gives back the exact bytes of every form (V2 Atomic, V1, Ou
     const es2 = lib.record.envelopeOf(try envelopeOf(a, s, try beef.serialize(a, subject))).?;
     try std.testing.expectEqualSlices(u8, ea.beef, es2.beef);
     try std.testing.expectEqual(beef.Form.subject, es2.form);
-    try std.testing.expectEqualSlices(u8, atomic[36..], try lib.record.beefOf(a, s, ea.beef));
+    try std.testing.expectEqualSlices(u8, atomic[36..], try lib.record.beefOf(a, g, ea.beef));
     // Not a pointer record: refused.
-    try std.testing.expectError(error.NotARecord, lib.record.encode(a, s, .{ .map = &.{} }));
+    try std.testing.expectError(error.NotARecord, lib.record.encode(a, g, .{ .map = &.{} }));
 }
 
 /// `t` with its input 0's unlocking script replaced by OP_1: a P2PKH spend whose script fails.
@@ -197,8 +160,11 @@ const Held = struct {
         for (self.held) |t| if (std.mem.eql(u8, &t.txid, &txid)) return t.raw;
         return null;
     }
+    fn coinHeight(_: *anyopaque, _: [32]u8) anyerror!?u32 {
+        return null;
+    }
     fn ctx(self: *Held) lib.spv.Context {
-        return .{ .ptr = self, .rootAtFn = rootAt, .knownRawFn = knownRaw };
+        return .{ .ptr = self, .rootAtFn = rootAt, .knownRawFn = knownRaw, .coinHeightFn = coinHeight, .heights = lib.chain.Network.regtest.heights(), .spend_height = 1 };
     }
 };
 
@@ -216,51 +182,4 @@ test "0.21.3 spv: a raw entry with no proof for a held transaction is not script
     // The same transaction not held: its script runs and fails.
     var not_held = Held{ .held = &.{fund} };
     try std.testing.expectError(error.ScriptFailed, lib.spv.verify(a, b, not_held.ctx()));
-}
-
-fn txidOf(n: u8) [32]u8 {
-    var t: [32]u8 = @splat(0x5a);
-    t[31] = n;
-    return t;
-}
-
-fn wtx(a: std.mem.Allocator, t: [32]u8) []const u8 {
-    return lib.facts.watchedTx(a, t) catch unreachable;
-}
-
-fn wout(a: std.mem.Allocator, t: [32]u8, v: u32) []const u8 {
-    return lib.facts.watchedOutput(a, t, v) catch unreachable;
-}
-
-test "skein next watchers: a watched name is exactly tx/<64 lower hex> or output/<64 lower hex>.<vout>" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const t = txidOf(7);
-    const hex = hdr.toHex(t);
-    switch (lib.facts.parseWatched(wtx(a, t)).?) {
-        .tx => |x| try std.testing.expectEqualSlices(u8, &t, &x),
-        else => return error.TestUnexpectedResult,
-    }
-    switch (lib.facts.parseWatched(wout(a, t, 4294967295)).?) {
-        .output => |o| {
-            try std.testing.expectEqualSlices(u8, &t, &o.txid);
-            try std.testing.expectEqual(@as(u32, 4294967295), o.vout);
-        },
-        else => return error.TestUnexpectedResult,
-    }
-    const upper = try std.ascii.allocUpperString(a, &hex);
-    for ([_][]const u8{
-        "",                                                             "tx/",
-        try std.fmt.allocPrint(a, "tx/{s}", .{hex[0..63]}),             try std.fmt.allocPrint(a, "tx/{s}", .{upper}),
-        try std.fmt.allocPrint(a, "tx/{s}/x", .{&hex}),                 try std.fmt.allocPrint(a, "output/{s}", .{&hex}),
-        try std.fmt.allocPrint(a, "output/{s}.", .{&hex}),              try std.fmt.allocPrint(a, "output/{s}.01", .{&hex}),
-        try std.fmt.allocPrint(a, "output/{s}.4294967296", .{&hex}),    try std.fmt.allocPrint(a, "output/{s}.-1", .{&hex}),
-        try std.fmt.allocPrint(a, "block/{s}", .{&hex}),                try std.fmt.allocPrint(a, "chain/tx/{s}", .{&hex}),
-    }) |bad| try std.testing.expect(lib.facts.parseWatched(bad) == null);
-    // A fact's watched name: its name less `<app>/`, only for the two kinds.
-    try std.testing.expectEqualStrings(wtx(a, t), lib.facts.watchedOf("chain", try std.fmt.allocPrint(a, "chain/tx/{s}", .{&hex})).?);
-    try std.testing.expectEqualStrings(wout(a, t, 3), lib.facts.watchedOf("chain", try std.fmt.allocPrint(a, "chain/output/{s}.3", .{&hex})).?);
-    try std.testing.expect(lib.facts.watchedOf("chain", try std.fmt.allocPrint(a, "chain/proof/{s}/{s}", .{ &hex, &hex })) == null);
-    try std.testing.expect(lib.facts.watchedOf("chain", try std.fmt.allocPrint(a, "other/tx/{s}", .{&hex})) == null);
 }

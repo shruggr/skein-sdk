@@ -139,6 +139,16 @@ pub const MemStore = struct {
     pub fn store(self: *MemStore) Store {
         return .{ .ptr = self, .getFn = getImpl, .putFn = putImpl, .putBlockFn = putBlockImpl, .keepFn = keepImpl, .eventsFn = eventsImpl, .emitFn = emitImpl };
     }
+    /// Its blocks, as a block getter (read.zig).
+    pub fn getter(self: *MemStore) @import("read.zig").Blocks {
+        return .{ .ptr = self, .getFn = struct {
+            fn get(ptr: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]const u8 {
+                const ms: *MemStore = @ptrCast(@alignCast(ptr));
+                const b = ms.blocks.get(cid) orelse return null;
+                return try a.dupe(u8, b);
+            }
+        }.get };
+    }
     /// How many facts were emitted (tests: "nothing new").
     pub fn factCount(self: *const MemStore) usize {
         return self.fact_rows.items.len;

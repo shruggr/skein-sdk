@@ -1,125 +1,90 @@
-//! The chain app's facts (plan-facts-index step 4: the chain app keeps only facts). Every name is
-//! under the app's own name (`<app>`, "chain" when installed as the node); numbers in names are
-//! fixed width; hashes are hex in display order (header.zig `toHex`). A later fact of a name
-//! replaces the earlier one; nothing is taken away.
+//! The chain's facts: the ONE place their names and records are made (the module writes them; the
+//! host only commits keys). Every fact is under `chain/`; numbers in names are fixed width; hashes in
+//! names are hex in display order (header.zig `toHex`). Every version of a fact is kept, counted 1, 2,
+//! 3 …; the latest is the fact's present. A record is dag-cbor `{kind: "event", event: <name>, app:
+//! "chain", …fields}`; a transaction is referred to by its `bitcoin-tx` CID, a header by its
+//! `bitcoin-block` CID, another fact by its record's CID.
 //!
-//!   <app>/header/<height, 10 digits>           {height, hash, header: <bitcoin-block CID>, root}
-//!   <app>/tip                                  {height, hash}
-//!   <app>/tx/<txid>                            {status: pending | seen | mined | rejected,
-//!                                               height? (mined), reason? (seen: reorged; rejected),
-//!                                               by? (rejected)}
-//!   <app>/output/<txid>.<vout>                 {state: spent | rolledBack, spentBy}
-//!   <app>/proof/<merkle root>/<txid>           {offset, depth}: the leaf of `txid` under that root
-//!   <app>/proven/<txid>/<merkle root>          {height}: the path's own claim of its block's height
-//!   <app>/watcher/tx/<txid>/<handle>/<callback> {}: that watcher watches `txid` (held or not yet)
-//!   <app>/watcher/output/<txid>.<vout>/<handle>/<callback>
-//!                                              {}: that watcher watches the output being spent
-//!                                              (step 5: a watched name is a fact's name less `<app>/`)
-//!
-//! A fact is emitted as `{event: <name>, …fields}`; the kernel records it as `{kind: "event",
-//! event, app, …fields}`.
+//!   chain/header/<height, 10 digits>   {height, hash, header: <bitcoin-block CID>, root: <bitcoin-tx
+//!                                       CID of the root node>}; or {height}: our best chain has no
+//!                                       header there (above the tip of a heavier, shorter branch taken)
+//!   chain/tip                          {height, hash}
+//!   chain/tx/<txid>                    one per transaction held, its versions the status history:
+//!                                       {status: "pending"}                       new or revived
+//!                                       {status: "pending", reason: "reorged", header: <record CID of
+//!                                        the header fact now at the height it was mined at>}
+//!                                       {status: "mined", height, header: <record CID of the header
+//!                                        fact relied on>, proof: <record CID of its proof fact>}
+//!                                       {status: "lost", by: <the winner's bitcoin-tx CID>, proof:
+//!                                        <the winner's proof record CID>}        another spend proven
+//!                                       {status: "rejected", reason, statement: <the signed request
+//!                                        record's CID>}
+//!                                       {status: "rejected" | "lost", reason: "input", root: <the
+//!                                        root's bitcoin-tx CID>, cause: <the parent's status record
+//!                                        CID>}                                    a cascade: its root's word
+//!   chain/output/<txid>.<vout>         {state: "spent" | "rolledBack", spentBy: <bitcoin-tx CID>}
+//!   chain/spend/<txid>.<vout>/<spender> {}: a held transaction spends that output (written once)
+//!   chain/proof/<root>/<txid>          {offset, depth, root: <the root node's bitcoin-tx CID>}: the
+//!                                       leaf of `txid` under that merkle root (its nodes are blocks)
+//!   chain/proven/<txid>/<root>         {height}: the path's own claim of its block's height
 const std = @import("std");
 const cbor = @import("cbor.zig");
 const hdr = @import("header.zig");
+const store = @import("store.zig");
 
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
 
-pub fn txName(a: Allocator, app: []const u8, txid: [32]u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/tx/{s}", .{ app, &hdr.toHex(txid) });
+/// The name every chain fact is under (the records' `app`).
+pub const app = "chain";
+
+pub const tip_name = "chain/tip";
+/// Every transaction's status fact.
+pub const tx_prefix = "chain/tx/";
+
+pub fn txName(a: Allocator, txid: [32]u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "chain/tx/{s}", .{&hdr.toHex(txid)});
 }
 
-pub fn outputName(a: Allocator, app: []const u8, txid: [32]u8, vout: u32) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/output/{s}.{d}", .{ app, &hdr.toHex(txid), vout });
+pub fn outputName(a: Allocator, txid: [32]u8, vout: u32) ![]const u8 {
+    return std.fmt.allocPrint(a, "chain/output/{s}.{d}", .{ &hdr.toHex(txid), vout });
 }
 
-pub fn headerName(a: Allocator, app: []const u8, height: u32) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/header/{d:0>10}", .{ app, height });
+pub fn headerName(a: Allocator, height: u32) ![]const u8 {
+    return std.fmt.allocPrint(a, "chain/header/{d:0>10}", .{height});
 }
 
-pub fn tipName(a: Allocator, app: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/tip", .{app});
+/// `chain/spend/<txid>.<vout>/<spender>`.
+pub fn spendName(a: Allocator, txid: [32]u8, vout: u32, spender: [32]u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "chain/spend/{s}.{d}/{s}", .{ &hdr.toHex(txid), vout, &hdr.toHex(spender) });
 }
 
-/// `<app>/proof/<root>/` — every leaf proven under one merkle root.
-pub fn proofPrefix(a: Allocator, app: []const u8, root: [32]u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/proof/{s}/", .{ app, &hdr.toHex(root) });
+/// `chain/spend/<txid>.<vout>/`: every held spender of one output.
+pub fn spendOutputPrefix(a: Allocator, txid: [32]u8, vout: u32) ![]const u8 {
+    return std.fmt.allocPrint(a, "chain/spend/{s}.{d}/", .{ &hdr.toHex(txid), vout });
 }
 
-pub fn proofName(a: Allocator, app: []const u8, root: [32]u8, txid: [32]u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/proof/{s}/{s}", .{ app, &hdr.toHex(root), &hdr.toHex(txid) });
+/// `chain/spend/<txid>.`: every held spender of any output of a transaction.
+pub fn spendTxPrefix(a: Allocator, txid: [32]u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "chain/spend/{s}.", .{&hdr.toHex(txid)});
 }
 
-/// `<app>/proven/<txid>/` — every merkle root a transaction is proven under.
-pub fn provenPrefix(a: Allocator, app: []const u8, txid: [32]u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/proven/{s}/", .{ app, &hdr.toHex(txid) });
+/// `chain/proof/<root>/`: every leaf proven under one merkle root.
+pub fn proofPrefix(a: Allocator, root: [32]u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "chain/proof/{s}/", .{&hdr.toHex(root)});
 }
 
-pub fn provenName(a: Allocator, app: []const u8, txid: [32]u8, root: [32]u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/proven/{s}/{s}", .{ app, &hdr.toHex(txid), &hdr.toHex(root) });
+pub fn proofName(a: Allocator, root: [32]u8, txid: [32]u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "chain/proof/{s}/{s}", .{ &hdr.toHex(root), &hdr.toHex(txid) });
 }
 
-/// A watched name (plan-facts-index step 5): the name of a fact of the app less `<app>/` —
-/// `tx/<txid>` (a transaction, held or not yet) or `output/<txid>.<vout>` (an output being spent).
-pub fn watchedTx(a: Allocator, txid: [32]u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "tx/{s}", .{&hdr.toHex(txid)});
+/// `chain/proven/<txid>/`: every merkle root a transaction is proven under.
+pub fn provenPrefix(a: Allocator, txid: [32]u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "chain/proven/{s}/", .{&hdr.toHex(txid)});
 }
 
-pub fn watchedOutput(a: Allocator, txid: [32]u8, vout: u32) ![]const u8 {
-    return std.fmt.allocPrint(a, "output/{s}.{d}", .{ &hdr.toHex(txid), vout });
-}
-
-/// What a watched name names: a transaction, or an output.
-pub const Watched = union(enum) {
-    tx: [32]u8,
-    output: struct { txid: [32]u8, vout: u32 },
-};
-
-fn isLowerHex(s: []const u8) bool {
-    if (s.len != 64) return false;
-    for (s) |ch| if (!((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'))) return false;
-    return true;
-}
-
-/// A watched name parsed, or null when it is not exactly one of the two forms, written as the
-/// fact names write them (`txName`, `outputName`): 64 lower-case hex digits; a vout in decimal, no
-/// leading zero, at most a u32.
-pub fn parseWatched(name: []const u8) ?Watched {
-    if (std.mem.startsWith(u8, name, "tx/")) {
-        const h = name[3..];
-        if (!isLowerHex(h)) return null;
-        return .{ .tx = hdr.fromHex(h) catch return null };
-    }
-    if (std.mem.startsWith(u8, name, "output/")) {
-        const rest = name[7..];
-        if (rest.len < 66 or rest[64] != '.') return null;
-        if (!isLowerHex(rest[0..64])) return null;
-        const d = rest[65..];
-        if (d.len == 0 or (d.len > 1 and d[0] == '0')) return null;
-        for (d) |ch| if (ch < '0' or ch > '9') return null;
-        const vout = std.fmt.parseInt(u32, d, 10) catch return null;
-        return .{ .output = .{ .txid = hdr.fromHex(rest[0..64]) catch return null, .vout = vout } };
-    }
-    return null;
-}
-
-/// The watched name of one of the app's facts (`<app>/tx/<txid>`, `<app>/output/<txid>.<vout>`),
-/// or null for any other fact.
-pub fn watchedOf(app: []const u8, name: []const u8) ?[]const u8 {
-    if (name.len <= app.len + 1 or !std.mem.startsWith(u8, name, app) or name[app.len] != '/') return null;
-    const w = name[app.len + 1 ..];
-    _ = parseWatched(w) orelse return null;
-    return w;
-}
-
-/// `<app>/watcher/<watched>/` — every watcher of a watched name.
-pub fn watcherPrefix(a: Allocator, app: []const u8, watched: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/watcher/{s}/", .{ app, watched });
-}
-
-/// `<app>/watcher/<watched>/<handle>/<callback>`.
-pub fn watcherName(a: Allocator, app: []const u8, watched: []const u8, id: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/watcher/{s}/{s}", .{ app, watched, id });
+pub fn provenName(a: Allocator, txid: [32]u8, root: [32]u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "chain/proven/{s}/{s}", .{ &hdr.toHex(txid), &hdr.toHex(root) });
 }
 
 /// The hash a name ends with (`…/<64 hex>`), or null.
@@ -128,24 +93,29 @@ pub fn tailHash(name: []const u8) ?[32]u8 {
     return hdr.fromHex(name[i + 1 ..]) catch null;
 }
 
-fn hexText(a: Allocator, h: [32]u8) !Value {
-    return .{ .text = try a.dupe(u8, &hdr.toHex(h)) };
+/// A transaction's `bitcoin-tx` CID (its txid), as a link.
+pub fn txLink(a: Allocator, txid: [32]u8) !Value {
+    return .{ .cid = try a.dupe(u8, &store.hashCid(.tx, txid)) };
 }
 
-/// A transaction's status fact: `{event: <app>/tx/<txid>, status, height?, reason?, by?}`.
-pub fn txFact(a: Allocator, app: []const u8, txid: [32]u8, status: []const u8, height: ?u64, reason: ?[]const u8, by: ?[32]u8) !Value {
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, &.{
-        .{ .key = "event", .value = .{ .text = try txName(a, app, txid) } },
-        .{ .key = "status", .value = .{ .text = status } },
-    });
-    if (height) |h| try es.append(a, .{ .key = "height", .value = .{ .uint = h } });
-    if (reason) |r| try es.append(a, .{ .key = "reason", .value = .{ .text = r } });
-    if (by) |b| try es.append(a, .{ .key = "by", .value = try hexText(a, b) });
-    return .{ .map = es.items };
+/// The txid a `bitcoin-tx` link names, or null.
+pub fn txOfLink(v: ?Value) ?[32]u8 {
+    const x = v orelse return null;
+    if (x != .cid) return null;
+    return store.bitcoinHash(x.cid);
 }
 
-/// Whether two facts of one name say the same (every field but the kernel's own: kind, event, app).
+/// A fact's record: `{kind: "event", event: <name>, app: "chain", …fields}`.
+pub fn record(a: Allocator, name: []const u8, fields: []const cbor.Entry) !Value {
+    const es = try a.alloc(cbor.Entry, fields.len + 3);
+    es[0] = .{ .key = "kind", .value = .{ .text = "event" } };
+    es[1] = .{ .key = "event", .value = .{ .text = name } };
+    es[2] = .{ .key = "app", .value = .{ .text = app } };
+    @memcpy(es[3..], fields);
+    return .{ .map = es };
+}
+
+/// Whether two records of one name say the same (every field but the kernel's own: kind, event, app).
 pub fn same(x: Value, y: Value) bool {
     if (x != .map or y != .map) return false;
     return covers(x, y) and covers(y, x);
