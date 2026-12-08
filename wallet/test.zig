@@ -595,9 +595,9 @@ test "vectors: spends signed through the oracle — frames, sighash, unlock, fee
             try std.testing.expectEqualStrings(str(in, "lockingScript"), try hexOf(a, lock));
             try std.testing.expectEqualSlices(u8, &(try hdr.fromHex(str(in, "sourceTxid"))), &tx.inputs[i].previous_outpoint.txid.bytes);
             try std.testing.expectEqual(vout, tx.inputs[i].previous_outpoint.index);
-            const pre = try bsvz.transaction.sighash.formatPreimage(a, &tx, i, bsvz.script.Script.init(lock), @intCast(sats), sighash_all_forkid);
+            const pre = try bsvz.transaction.sighash.formatPreimage(a, &tx, i, bsvz.script.Script.init(lock), @intCast(sats), sighash_all_forkid, true);
             try std.testing.expectEqualStrings(str(in, "preimage"), try hexOf(a, pre));
-            const d = try bsvz.transaction.sighash.digest(a, &tx, i, bsvz.script.Script.init(lock), @intCast(sats), sighash_all_forkid);
+            const d = try bsvz.transaction.sighash.digest(a, &tx, i, bsvz.script.Script.init(lock), @intCast(sats), sighash_all_forkid, true);
             try std.testing.expectEqualStrings(str(in, "sighash"), try hexOf(a, &d.bytes));
             try std.testing.expectEqualStrings(str(in, "unlockingScript"), try hexOf(a, tx.inputs[i].unlocking_script.bytes));
             var unlock: std.ArrayList(u8) = .empty;
@@ -679,12 +679,15 @@ test "vectors: Rúnar AMM pool spends execute OP_2MUL — verified under Chronic
         };
         // ExecutionFlags{}: current mainnet rules, Chronicle on (the flags the wallet and the overlay verify with).
         try std.testing.expect(try bsvz.script.interpreter.verifyPrevout(ctx));
-        // Before Chronicle OP_2MUL is a disabled opcode.
+        // Before Chronicle OP_2MUL is a disabled opcode: the node's word for a spend after Genesis and
+        // before Chronicle (bsvz a96df35: flags by era, no named presets).
+        const heights = bsvz.script.context.ActivationHeights.mainnet;
         var pre = ctx;
-        pre.flags = bsvz.script.interpreter.ExecutionFlags.postGenesisBsv();
+        pre.flags = heights.blockValidationFlags(700_000, 700_000);
         try std.testing.expectError(error.UnknownOpcode, bsvz.script.interpreter.verifyPrevout(pre));
         var legacy = ctx;
-        legacy.flags = bsvz.script.interpreter.ExecutionFlags.legacyReference();
+        // Before Genesis (the legacy rules).
+        legacy.flags = heights.blockValidationFlags(600_000, 600_000);
         try std.testing.expect(!(bsvz.script.interpreter.verifyPrevout(legacy) catch false));
         counts.chronicle += 1;
     }
