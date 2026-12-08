@@ -53,6 +53,8 @@ pub const raw = struct {
 /// "chain") reads that source's facts instead → [{name, version: bytes, cid, record}] in key order
 /// (name, then version; a newer version sorts after), `after` a version. A check, a read and a
 /// kernel call may read a source; a step and a recheck are refused it. `sourceQuery` adds it.
+/// A prefix read of another source is not held (a commit is not refused when it changes): a write
+/// that depends on a fact reads that fact by name.
 pub fn events(a: Allocator, query: Value) !Value {
     const q = try cbor.encode(a, query);
     return cbor.decode(a, try result(a, raw.events, .{ q.ptr, n32(q.len) }));
