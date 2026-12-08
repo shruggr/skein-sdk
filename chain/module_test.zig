@@ -38,19 +38,30 @@ const Out = struct { txid: [32]u8, vout: u32 };
 /// A transaction: inputs with empty unlocking scripts, outputs of `sats` each locked by `<tag>
 /// OP_DROP OP_TRUE` (an empty unlocking script verifies), locktime 0.
 fn mk(a: Allocator, ins: []const Out, sats: []const u64, tag: u8) !Tx {
+    const outs = try a.alloc(TxOut, sats.len);
+    for (outs, sats) |*o, v| o.* = .{ .sats = v, .script = try a.dupe(u8, &.{ 1, tag, 0x75, 0x51 }) };
+    return mkFull(a, ins, outs, 0xffff_ffff, 0);
+}
+
+const TxOut = struct { sats: u64, script: []const u8 };
+
+/// A transaction with every input's sequence and the lock time given.
+fn mkFull(a: Allocator, ins: []const Out, outs: []const TxOut, sequence: u32, locktime: u32) !Tx {
     var o: std.ArrayList(u8) = .empty;
     try o.appendSlice(a, &.{ 1, 0, 0, 0, @intCast(ins.len) });
     for (ins) |in| {
         try o.appendSlice(a, &in.txid);
         try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, in.vout)));
-        try o.appendSlice(a, &.{ 0, 0xff, 0xff, 0xff, 0xff });
+        try o.append(a, 0);
+        try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, sequence)));
     }
-    try o.append(a, @intCast(sats.len));
-    for (sats) |s| {
-        try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u64, s)));
-        try o.appendSlice(a, &.{ 4, 1, tag, 0x75, 0x51 });
+    try o.append(a, @intCast(outs.len));
+    for (outs) |x| {
+        try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u64, x.sats)));
+        try o.append(a, @intCast(x.script.len));
+        try o.appendSlice(a, x.script);
     }
-    try o.appendSlice(a, &.{ 0, 0, 0, 0 });
+    try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, locktime)));
     return .{ .raw = o.items, .txid = beef.txidOf(o.items) };
 }
 
@@ -258,15 +269,37 @@ const World = struct {
 
 // ---------------------------------------------------------------- the check `chain.beef` (the door's tests)
 
-/// Chain state with mainnet's block 0 and one header at `height` (the facts as the header method
-/// states them, written straight into the host).
+/// Chain state with mainnet's block 0, one header at `height`, and a tip past Chronicle (`main_tip`)
+/// with the 11 headers ending at it (the facts as the header method states them, written straight
+/// into the host).
 fn mainState(a: Allocator, h: *Host, height: u32, header: []const u8) !void {
     const g = lib.chain.Network.main.genesis();
     try putHeaderFact(a, h, 0, &g);
     try putHeaderFact(a, h, height, header);
+    try tipAt(a, h, main_tip);
+}
+
+const main_tip: u32 = 950_000;
+const tip_time: u32 = 1_760_000_000;
+
+/// The tip at `top`, with a header at each of the 11 heights ending at it that has none (times 600 s
+/// apart, ending at `tip_time`).
+fn tipAt(a: Allocator, h: *Host, top: u32) !void {
+    var k: u32 = 0;
+    while (k <= 10) : (k += 1) {
+        const at = top - k;
+        if ((try h.reader().header(a, at)) != null) continue;
+        const raw = try a.alloc(u8, 80);
+        @memset(raw, 0);
+        raw[0] = 1;
+        std.mem.writeInt(u32, raw[36..40], at, .little);
+        std.mem.writeInt(u32, raw[68..72], tip_time - 600 * k, .little);
+        try putHeaderFact(a, h, at, raw);
+    }
+    const t = (try h.reader().header(a, top)).?.header.?;
     try putFact(a, h, facts.tip_name, &.{
-        .{ .key = "height", .value = .{ .uint = height } },
-        .{ .key = "hash", .value = .{ .text = try a.dupe(u8, &hdr.toHex(hdr.hash(header[0..80]))) } },
+        .{ .key = "height", .value = .{ .uint = top } },
+        .{ .key = "hash", .value = .{ .text = try a.dupe(u8, &hdr.toHex(t.hash)) } },
     });
 }
 
@@ -728,10 +761,7 @@ test "chain.beef: go-sdk's real BEEFs with a BUMP level out of offset order pass
             };
         }
         try std.testing.expect(unsorted);
-        try putFact(a, &h, facts.tip_name, &.{
-            .{ .key = "height", .value = .{ .uint = top } },
-            .{ .key = "hash", .value = .{ .text = try a.dupe(u8, &hdr.toHex(@splat(0))) } },
-        });
+        try tipAt(a, &h, top);
         const p = try passOf(try module.pointerOf(a, h.reader(), bytes));
         var both = Both{ .h = &h, .extra = p.blocks };
         try std.testing.expectEqualSlices(u8, bytes, (try lib.record.restore(a, both.getter(), p.envelope, &.{p.pointer})).bytes);
@@ -973,7 +1003,7 @@ test "beefOf: one BUMP per block — a child of two transactions of one block, e
     const f2 = try fund(a, 4, 2);
     const leaves = [_][32]u8{ f1.txid, filler(3), f2.txid, filler(4) };
     const h = try w.block(&leaves);
-    const c = try mk(a, &.{ .{ .txid = f1.txid, .vout = 0 }, .{ .txid = f2.txid, .vout = 0 } }, &.{500}, 0x31);
+    const c = try mk(a, &.{ .{ .txid = f1.txid, .vout = 0 }, .{ .txid = f2.txid, .vout = 0 } }, &.{5_000}, 0x31);
     try w.submit(try beefV2(a, c.txid, &.{ try pathOf(a, h, &leaves, 0), try pathOf(a, h, &leaves, 2) }, &.{ .{ .tx = f1, .bump = 0 }, .{ .tx = f2, .bump = 1 }, .{ .tx = c } }));
     try w.expectWord("mined", f1);
     try w.expectWord("mined", f2);
@@ -1329,4 +1359,79 @@ test "Q-K: a rejection's part relies on the rejected transaction's output facts 
     try std.testing.expectError(error.Refused, w.h.commit(rej2));
     try std.testing.expectEqual(@as(u16, 409), (try w.h.reject(a, t.txid, "r")).?.status);
     try w.expectWord("pending", t);
+}
+
+// ---------------------------------------------------------------- the node's transaction rules (bsvz)
+
+/// The check over an Atomic BEEF of a proven parent (its BUMP) and `child`: the refusal, if any.
+fn checkChild(w: *World, m: Mined, child: Tx) !?module.Refusal {
+    return refusalOf(try w.h.check(w.a, try beefV2(w.a, child.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = child } })));
+}
+
+fn expectRule(r: ?module.Refusal, rule: []const u8) !void {
+    const x = r orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqual(@as(u16, 400), x.status);
+    try std.testing.expectEqualStrings("ERR_BEEF", x.code);
+    try expectRefused(x, rule);
+}
+
+const keep = [_]u8{ 1, 0x99, 0x75, 0x51 };
+
+test "rules: finality — a lock time by height at the next block's height is not final, one below is; by time at the tip's median time past is not final, one below is; all-final sequences are final whatever the lock time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try World.init(a);
+    const m = try minedFund(&w, 0xe1, 1);
+    try w.empties(12);
+    const next = w.hs.height() + 1;
+    var times: [11]u32 = undefined;
+    for (&times, 0..) |*t, k| t.* = std.mem.readInt(u32, w.hs.raws.items[w.hs.height() - k][68..72], .little);
+    std.mem.sort(u32, &times, {}, std.sort.asc(u32));
+    const mtp = times[5];
+    const ins = [_]Out{.{ .txid = m.tx.txid, .vout = 0 }};
+    const outs = [_]TxOut{.{ .sats = 1_000, .script = &keep }};
+    try expectRule(try checkChild(&w, m, try mkFull(a, &ins, &outs, 0, next)), "NonFinal");
+    try std.testing.expect((try checkChild(&w, m, try mkFull(a, &ins, &outs, 0, next - 1))) == null);
+    try expectRule(try checkChild(&w, m, try mkFull(a, &ins, &outs, 0, mtp)), "NonFinal");
+    try std.testing.expect((try checkChild(&w, m, try mkFull(a, &ins, &outs, 0, mtp - 1))) == null);
+    try std.testing.expect((try checkChild(&w, m, try mkFull(a, &ins, &outs, 0xffff_ffff, next + 1000))) == null);
+}
+
+test "rules: a coinbase output spent at 99 confirmations is premature, at 100 it passes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try World.init(a);
+    const cb = try mk(a, &.{.{ .txid = @splat(0), .vout = 0xffff_ffff }}, &.{5_000_000_000}, 0xe2);
+    const leaves = [_][32]u8{ cb.txid, filler(0xe2) };
+    const h = try w.block(&leaves);
+    const m = Mined{ .tx = cb, .height = h, .bump = try pathOf(a, h, &leaves, 0) };
+    const child = try spend(a, cb, &.{0}, 0xe3);
+    try w.empties(98); // the next block is h + 99
+    try std.testing.expectEqual(h + 99, w.hs.height() + 1);
+    try expectRule(try checkChild(&w, m, child), "PrematureCoinbaseSpend");
+    try w.empties(1);
+    try std.testing.expect((try checkChild(&w, m, child)) == null);
+}
+
+test "rules: amounts — an output of MAX_MONEY passes, one over is refused; an input above MAX_MONEY refused; inputs below outputs refused; a P2SH output refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try World.init(a);
+    const max: u64 = @intCast(bsvz.transaction.rules.max_money);
+    const f = try mk(a, &.{.{ .txid = @splat(0xe4), .vout = 0 }}, &.{ max, max + 1, 10_000 }, 0xe4);
+    const leaves = [_][32]u8{ f.txid, filler(0xe4) };
+    const h = try w.block(&leaves);
+    const m = Mined{ .tx = f, .height = h, .bump = try pathOf(a, h, &leaves, 0) };
+    const in0 = [_]Out{.{ .txid = f.txid, .vout = 0 }};
+    try std.testing.expect((try checkChild(&w, m, try mkFull(a, &in0, &.{.{ .sats = max, .script = &keep }}, 0xffff_ffff, 0))) == null);
+    try expectRule(try checkChild(&w, m, try mkFull(a, &in0, &.{.{ .sats = max + 1, .script = &keep }}, 0xffff_ffff, 0)), "OutputTooLarge");
+    try expectRule(try checkChild(&w, m, try mkFull(a, &.{.{ .txid = f.txid, .vout = 1 }}, &.{.{ .sats = 1, .script = &keep }}, 0xffff_ffff, 0)), "InputValueOutOfRange");
+    const in2 = [_]Out{.{ .txid = f.txid, .vout = 2 }};
+    try std.testing.expect((try checkChild(&w, m, try mkFull(a, &in2, &.{.{ .sats = 10_000, .script = &keep }}, 0xffff_ffff, 0))) == null);
+    try expectRule(try checkChild(&w, m, try mkFull(a, &in2, &.{.{ .sats = 10_001, .script = &keep }}, 0xffff_ffff, 0)), "InputsBelowOutputs");
+    const p2sh = [_]u8{ 0xa9, 0x14 } ++ [_]u8{0x55} ** 20 ++ [_]u8{0x87};
+    try expectRule(try checkChild(&w, m, try mkFull(a, &in2, &.{.{ .sats = 1_000, .script = &p2sh }}, 0xffff_ffff, 0)), "P2SHOutput");
 }

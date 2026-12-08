@@ -821,6 +821,7 @@ pub fn pointerOf(a: Allocator, r: Reader, bytes: []const u8) !Pointed {
         .validatedFn = Ctx.validated,
         .heights = net.heights(),
         .spend_height = tip.height + 1,
+        .median_time_past = try medianTimePast(r, a, tip.height),
     }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.MissingInput, error.UnknownTxidOnly => return refuse(a, 409, "ERR_HELD", "{s}: {s}", .{ @errorName(e), spvWhy(e) }),
@@ -894,6 +895,25 @@ pub fn pointerOf(a: Allocator, r: Reader, bytes: []const u8) !Pointed {
     return .{ .pass = .{ .envelope = env, .blocks = out.blocks.items, .pointer = pointer, .txid = subject, .verified = got.verified } };
 }
 
+/// The median time past at `tip` (Q-L; bitcoin-sv block_index.h:720-733): the median of the times of
+/// the 11 headers of our best chain ending at it (fewer near block 0), from memory.
+fn medianTimePast(r: Reader, a: Allocator, tip: u32) !u32 {
+    var times: [11]u32 = undefined;
+    var n: usize = 0;
+    var h: u32 = tip;
+    while (n < 11) : (n += 1) {
+        const at = (try r.header(a, h)) orelse return error.MemoryGap;
+        times[n] = (at.header orelse return error.MemoryGap).time;
+        if (h == 0) {
+            n += 1;
+            break;
+        }
+        h -= 1;
+    }
+    std.mem.sort(u32, times[0..n], {}, std.sort.asc(u32));
+    return times[n / 2];
+}
+
 /// Blocks as a getter.
 const BlockList = struct {
     blocks: []const Block,
@@ -922,6 +942,24 @@ fn spvWhy(e: anyerror) []const u8 {
         error.UnknownTxidOnly => "a txid-only entry for a transaction not held here (or dead): only a held one may be named by txid alone",
         error.ScriptFailed => "an unlocking script of a transaction no BUMP proves does not verify",
         error.NotParentsFirst => "its transactions spend in a cycle: no order puts parents first",
+        error.SpendHeightOutOfRange, error.SpendBeforeGenesis => "the chain's next block is outside the eras the transaction rules cover",
+        error.Coinbase => "a coinbase transaction is valid only as a block's first",
+        error.NoInputs => "a transaction with no inputs",
+        error.NoOutputs => "a transaction with no outputs",
+        error.Oversize => "a transaction above the size limit",
+        error.NegativeOutput => "an output with a negative amount",
+        error.OutputTooLarge => "an output above MAX_MONEY",
+        error.OutputTotalTooLarge => "outputs totalling above MAX_MONEY",
+        error.P2SHOutput => "a P2SH output, not allowed after Genesis",
+        error.NullPrevout => "an input spending the null outpoint",
+        error.DuplicateInput => "an outpoint spent twice by one transaction",
+        error.NonFinal => "a transaction not final in the next block (its lock time, by height or by the median time past)",
+        error.InputsUnavailable => "an input whose coin is unavailable",
+        error.ConfiscationTransaction => "a confiscation transaction (the whitelist is not seen here)",
+        error.PrematureCoinbaseSpend => "a spend of a coinbase output before 100 confirmations",
+        error.PrematureConfiscationSpend => "a spend of a confiscation output before 1000 confirmations",
+        error.InputValueOutOfRange => "an input amount, or the input total, outside MAX_MONEY",
+        error.InputsBelowOutputs => "inputs below outputs",
         else => "the BEEF's check failed",
     };
 }

@@ -164,7 +164,7 @@ const Held = struct {
         return null;
     }
     fn ctx(self: *Held) lib.spv.Context {
-        return .{ .ptr = self, .rootAtFn = rootAt, .knownRawFn = knownRaw, .coinHeightFn = coinHeight, .heights = lib.chain.Network.regtest.heights(), .spend_height = 1 };
+        return .{ .ptr = self, .rootAtFn = rootAt, .knownRawFn = knownRaw, .coinHeightFn = coinHeight, .heights = lib.chain.Network.regtest.heights(), .spend_height = 1, .median_time_past = 0 };
     }
 };
 

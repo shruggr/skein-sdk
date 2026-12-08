@@ -9,12 +9,17 @@
 //! transaction we already hold (and is not dead); a raw copy of one we hold is
 //! treated the same (its scripts are not run again: it was checked when it
 //! entered), as is one whose scripts this host's module passed lately
-//! (`validated`: a skip, never a fact).
+//! (`validated`: a skip, never a fact). Before its scripts, every transaction no BUMP proves and not
+//! held passes the node's transaction rules (bsvz `transaction.rules.check`: structure, amounts,
+//! finality against the spend height and the median time past, coinbase and confiscation maturity
+//! from each coin's height), always — `validated` skips scripts only.
 const std = @import("std");
 const bsvz = @import("bsvz");
 const beef_mod = @import("beef.zig");
 
-pub const Error = error{ UnknownHeader, RootMismatch, NotInBump, MissingInput, UnknownTxidOnly, ScriptFailed, NotParentsFirst, OutOfMemory };
+const rules = bsvz.transaction.rules;
+
+pub const Error = error{ UnknownHeader, RootMismatch, NotInBump, MissingInput, UnknownTxidOnly, ScriptFailed, NotParentsFirst, OutOfMemory } || rules.Error;
 
 /// What SPV asks of the chain: a header's merkle root, a transaction we hold (one that entered
 /// through this verifier and is not dead — never merely bytes the store has for the hash), where a held
@@ -30,6 +35,9 @@ pub const Context = struct {
     validatedFn: ?*const fn (ptr: *anyopaque, txid: [32]u8) anyerror!bool = null,
     heights: ActivationHeights,
     spend_height: u32,
+    /// The median time past of the tip (the 11 headers ending at it): the lock-time cutoff for a spend
+    /// at `spend_height`.
+    median_time_past: u32,
 };
 
 pub const ActivationHeights = bsvz.script.context.ActivationHeights;
@@ -106,7 +114,8 @@ pub fn verify(arena: std.mem.Allocator, given: beef_mod.Beef, ctx: Context) !Res
         const tx = e.tx.?;
         const srcs = try arena.alloc(bsvz.transaction.Output, tx.inputs.len);
         const coins = try arena.alloc(u32, tx.inputs.len);
-        for (tx.inputs, srcs, coins) |in, *src_out, *coin| {
+        const rcoins = try arena.alloc(rules.Coin, tx.inputs.len);
+        for (tx.inputs, srcs, coins, rcoins) |in, *src_out, *coin, *rc| {
             const src_txid = in.previous_outpoint.txid.bytes;
             const at = b.indexOf(src_txid);
             const src_raw = if (at) |j| (b.entries[j].raw orelse (try ctx.knownRawFn(ctx.ptr, arena, src_txid)) orelse return error.MissingInput) else (try ctx.knownRawFn(ctx.ptr, arena, src_txid)) orelse return error.MissingInput;
@@ -119,7 +128,19 @@ pub fn verify(arena: std.mem.Allocator, given: beef_mod.Beef, ctx: Context) !Res
                 coin.* = provenHeight(b, b.entries[j]) orelse ActivationHeights.unmined;
             };
             if (coin.* == ActivationHeights.unmined) coin.* = (try ctx.coinHeightFn(ctx.ptr, src_txid)) orelse ActivationHeights.unmined;
+            // The node's coin: an output not yet mined is taken as mined at the spend height.
+            rc.* = .{
+                .satoshis = src_out.satoshis,
+                .height = if (coin.* == ActivationHeights.unmined) ctx.spend_height else coin.*,
+                .coinbase = src.isCoinbase(),
+                .confiscation = rules.isConfiscation(&src),
+            };
         }
+        try rules.check(arena, &tx, .{
+            .network = ctx.heights,
+            .spend = .{ .height = ctx.spend_height, .median_time_past = ctx.median_time_past },
+            .coins = rcoins,
+        });
         if (ctx.validatedFn) |f| if (try f(ctx.ptr, e.txid)) continue;
         for (tx.inputs, srcs, coins, 0..) |in, src_out, coin, k| {
             const ok = bsvz.script.interpreter.verifyPrevout(.{
