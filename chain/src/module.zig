@@ -18,7 +18,7 @@
 //!             blocks and its pointer record, the envelope where the bytes were; nothing written
 //!   record    the recording at an instance's COMMIT: the chain part for the pointer record the check
 //!             made (fresh transactions, spends, outputs, proofs, statuses, the cascade)
-//!   reject    the built-in check `chain.reject` (the chain instance's CHECK) and its recording at COMMIT
+//!   reject    the rejection's check (`kernel.reject`, the chain instance's CHECK) and its recording at COMMIT
 //!
 //! Every root compared with our header is a reliance on that height's header fact; every status fact a
 //! decision read is a reliance (a write over it, or a fact a decision stood on, refuses the part when
@@ -1103,7 +1103,7 @@ pub fn recordBeef(a: Allocator, r: Reader, pointer: []const u8, blocks: read.Blo
     return .{ .ok = .{ .part = try v.part(), .txid = subject } };
 }
 
-// ---------------------------------------------------------------- a rejection (chain.reject)
+// ---------------------------------------------------------------- a rejection (kernel.reject)
 
 fn rejectRefusal(v: *View, txid: [32]u8) !?Refusal {
     if (!try held(v, txid)) return .{ .status = 404, .code = "ERR_UNKNOWN", .reason = try std.fmt.allocPrint(v.a, "UnknownTransaction: {s} is not held here", .{&hdr.toHex(txid)}) };
@@ -1112,7 +1112,7 @@ fn rejectRefusal(v: *View, txid: [32]u8) !?Refusal {
     return null;
 }
 
-/// The check `chain.reject` (the chain instance's CHECK): a rejection of `txid` is refused when it is
+/// The rejection's check (`kernel.reject`, the chain instance's CHECK): a rejection of `txid` is refused when it is
 /// not held (404), or it or a descendant is proven on our chain (409). Nothing is written.
 pub fn rejectCheck(a: Allocator, r: Reader, txid: [32]u8) !?Refusal {
     var v = View.init(a, r, false);
