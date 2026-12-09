@@ -44,6 +44,7 @@ pub const raw = struct {
     pub extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     pub extern "skein" fn off(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
+    pub extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
 };
 
 /// A read of the event index (shruggr/skein 0.5.0): `query` {name | prefix, after?, limit?, latest?}
@@ -68,22 +69,48 @@ pub fn sourceQuery(a: Allocator, source: []const u8, query: Value) !Value {
     return m.value();
 }
 
-/// The chain slice: a subscription's fact — `<app>/subscription/<source>/<fact>` {route} (`app` the
-/// emitting app's own name; `source` a handle or "chain"; `fact` the fact's full name; `route` the
-/// app's event row the host pings when the fact gets a newer version; null ends the subscription).
-pub fn subscriptionFact(a: Allocator, app: []const u8, source: []const u8, fact: []const u8, route: ?[]const u8) !Value {
+/// A service request (plan-host-events.md section 9): the kernel states the fact
+/// `kernel/srv/<service>/<path>` under its own name, {kind: "event", event, app: "kernel", from: <the
+/// calling app>, request: `record`}, listed on this step's update; the host's service of that name
+/// reads it from the store. No permission check, no answer, no thread. `service` is one name segment,
+/// `path` not empty (with it, a fact's name); neither holds NUL. Only in a step: refused in a check,
+/// a read row and a kernel call. Kept when the step ends without error.
+pub fn srv(a: Allocator, service: []const u8, path: []const u8, record: Value) !void {
+    const bytes = try cbor.encode(a, record);
+    if (raw.srv(service.ptr, n32(service.len), path.ptr, n32(path.len), bytes.ptr, n32(bytes.len)) < 0) return failed();
+}
+
+/// The service a subscription is requested of.
+pub const SUB_SERVICE = "sub";
+
+/// A subscription's path: `<source>/<fact>` (`source` a handle or "chain"; `fact` the fact's full
+/// name) — the kernel's fact `kernel/srv/sub/<source>/<fact>`.
+pub fn subscriptionPath(a: Allocator, source: []const u8, fact: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ source, "/", fact });
+}
+
+/// A subscription request's record: {route} (`route` the app's event row the host pings when the
+/// fact gets a newer version), or, `end`, {route, end: true} ending that route's subscription.
+pub fn subscriptionRecord(a: Allocator, route: []const u8, end: bool) !Value {
     var m = cbor.MapBuilder.init(a);
-    try m.put("event", cbor.string(try std.mem.concat(a, u8, &.{ app, "/subscription/", source, "/", fact })));
-    try m.put("route", if (route) |r| cbor.string(r) else .null);
+    try m.put("route", cbor.string(route));
+    if (end) try m.put("end", .{ .bool = true });
     return m.value();
 }
 
-/// The chain slice: state (or, `route` null, end) a subscription — emits `subscriptionFact`. When
-/// the step ends without error the host's follower pings `route` with {source, fact} on each newer
-/// version; the kernel reads the fact itself and hands the row's handler {source, name, version,
-/// cid, record}. → the fact record's CID.
-pub fn subscribe(a: Allocator, app: []const u8, source: []const u8, fact: []const u8, route: ?[]const u8) ![]u8 {
-    return emitEvent(a, try subscriptionFact(a, app, source, fact, route));
+/// The chain slice: subscribe `route` to `source`'s fact `fact` — the service request `sub`. Each
+/// statement is a subscription of its own (another app's, or another route's, stays). When the step
+/// ends without error the host's follower pings `route` with {source, fact} on each newer version;
+/// the kernel checks the calling app's latest statement naming `route` is live, reads the fact itself
+/// and hands the row's handler {source, name, version, cid, record}, each version once per route.
+pub fn subscribe(a: Allocator, source: []const u8, fact: []const u8, route: []const u8) !void {
+    return srv(a, SUB_SERVICE, try subscriptionPath(a, source, fact), try subscriptionRecord(a, route, false));
+}
+
+/// The chain slice: end the calling app's subscription of `route` to `source`'s fact `fact` (its
+/// other routes, and other apps', stay).
+pub fn unsubscribe(a: Allocator, source: []const u8, fact: []const u8, route: []const u8) !void {
+    return srv(a, SUB_SERVICE, try subscriptionPath(a, source, fact), try subscriptionRecord(a, route, true));
 }
 
 /// `on(name, fn)` (shruggr/skein 0.5.2; skein next: always a function): `func` — "<role>.<fn>", or
@@ -199,7 +226,7 @@ pub fn launch(a: Allocator, prog: []const u8, args: []const u8) ![]u8 {
 
 // There is no `subscribe` import (skein-sdk 0.3.0, shruggr/skein#77): the route table is the
 // kernel's, changed by root's requests at a `kernel.route` row, never by a program import. (The
-// chain slice's `subscribe` above is a fact the app emits, not an import.)
+// chain slice's `subscribe` above is the service request `sub` through `srv`, not a route.)
 
 /// Key work (skein next, design section 6): a BRC-100 request frame (8, 11, 12, 13, 15) → the
 /// identity of the signing thread the kernel launched for it. The thread starts when this step
@@ -210,11 +237,10 @@ pub fn sign(a: Allocator, frame: []const u8) ![]u8 {
     return result(a, raw.sign, .{ frame.ptr, n32(frame.len) });
 }
 
-/// Emit an event (skein next: the one way out): `event` a map {event: <name>, …fields} — a fact
-/// under the emitting app's own name, or a membership declaration (subscribe, beacon, liveness) →
-/// the event record's CID. Handed to the host when this step ends without error. (A transaction
-/// reaches the network by an instance's commit of its BEEF: the chain module hands each pending one
-/// to the broadcaster.)
+/// Emit an event: `event` a map {event: <name>, …fields} — a fact under the emitting app's own name
+/// → the event record's CID. Stated when this step ends without error; the host reads it from the
+/// store. (A transaction reaches the network by an instance's commit of its BEEF: the broadcaster
+/// reads each pending status fact the chain module writes.)
 pub fn emitEvent(a: Allocator, event: Value) ![]u8 {
     const bytes = try cbor.encode(a, event);
     return result(a, raw.emit, .{ bytes.ptr, n32(bytes.len) });
@@ -479,7 +505,7 @@ test "asName: a named call's input carries `as`; a nameless one, and a step, non
     try std.testing.expect(asName(n.value()) == null);
 }
 
-test "the chain slice: sourceQuery sets `source` on the events query; subscriptionFact names <app>/subscription/<source>/<fact> {route}, null ending it" {
+test "the chain slice: sourceQuery sets `source` on the events query; a subscription is the service request sub at <source>/<fact>, {route} stating it, {route, end: true} ending it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -491,8 +517,13 @@ test "the chain slice: sourceQuery sets `source` on the events query; subscripti
     try std.testing.expectEqualStrings("chain", sq.get("source").?.string);
     try std.testing.expectEqualStrings("chain/tip", sq.get("name").?.string);
     try std.testing.expectEqual(@as(usize, 3), sq.map.len);
-    const f = try subscriptionFact(a, "txstatus", "chain", "chain/tx/ab", "txstatus/status");
-    try std.testing.expectEqualStrings("txstatus/subscription/chain/chain/tx/ab", f.get("event").?.string);
+    try std.testing.expectEqualStrings("sub", SUB_SERVICE);
+    try std.testing.expectEqualStrings("chain/chain/tx/ab", try subscriptionPath(a, "chain", "chain/tx/ab"));
+    const f = try subscriptionRecord(a, "txstatus/status", false);
+    try std.testing.expectEqual(@as(usize, 1), f.map.len);
     try std.testing.expectEqualStrings("txstatus/status", f.get("route").?.string);
-    try std.testing.expect((try subscriptionFact(a, "x", "peer", "y/z", null)).get("route").? == .null);
+    const e = try subscriptionRecord(a, "x/heard", true);
+    try std.testing.expectEqual(@as(usize, 2), e.map.len);
+    try std.testing.expectEqualStrings("x/heard", e.get("route").?.string);
+    try std.testing.expect(e.get("end").?.bool);
 }

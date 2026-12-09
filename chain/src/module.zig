@@ -1,8 +1,7 @@
 //! The chain module (plan-chain-module.md section 5): the chain's rules in one place. It reads the
 //! chain area through `read.Reader` and writes nothing: every method returns what it decided — the
 //! fact writes (name, the base version it read, the new record's CID), the blocks, the reliances
-//! (name, version, record CID: version 0 is "no fact"), the transactions to hand to the broadcaster —
-//! and the host turns that into one conditioned write (each base version still the latest, each
+//! (name, version, record CID: version 0 is "no fact") — and the host turns that into one conditioned write (each base version still the latest, each
 //! reliance still holding; else nothing is written and the method is run again from a fresh read).
 //! It keeps nothing between calls: the same reads give the same answer.
 //!
@@ -49,15 +48,12 @@ pub const Write = struct { name: []const u8, base: u64, was: ?[]const u8, cid: [
 /// A reliance: the fact `name` is still at `version` (0: no fact) holding `cid`.
 pub const Reliance = struct { name: []const u8, version: u64, cid: ?[]const u8 };
 pub const Block = struct { cid: []const u8, bytes: []const u8 };
-/// A transaction to hand to the broadcaster once the part is written: its status fact's version.
-pub const Handoff = struct { txid: [32]u8, version: u64 };
 
 /// What a method decided.
 pub const Part = struct {
     writes: []const Write = &.{},
     relied: []const Reliance = &.{},
     blocks: []const Block = &.{},
-    broadcast: []const Handoff = &.{},
 };
 
 /// A refusal: the HTTP status, the code (the old chain app's), why.
@@ -87,7 +83,6 @@ const View = struct {
     blocks: std.ArrayList(Block) = .empty,
     held_blocks: std.StringHashMapUnmanaged([]const u8) = .empty,
     changed: std.ArrayList([32]u8) = .empty,
-    broadcast: std.ArrayList(Handoff) = .empty,
 
     fn init(a: Allocator, r: Reader, rely_tx: bool) View {
         return .{ .a = a, .r = r, .rely_tx = rely_tx };
@@ -193,7 +188,7 @@ const View = struct {
     fn part(v: *View) !Part {
         var relied: std.ArrayList(Reliance) = .empty;
         for (v.relied.items) |r| if (v.states.get(r.name).?.wrote == 0) try relied.append(v.a, r);
-        return .{ .writes = v.writes.items, .relied = relied.items, .blocks = v.blocks.items, .broadcast = v.broadcast.items };
+        return .{ .writes = v.writes.items, .relied = relied.items, .blocks = v.blocks.items };
     }
 
     /// The view as a reader: the read rules (read.zig) over it, its own writes visible, a status fact
@@ -259,17 +254,12 @@ fn held(v: *View, txid: [32]u8) !bool {
 }
 
 /// A status, when it changes. A change restates its inputs' output facts and is reexamined in its
-/// held spenders (`settle`); pending asks for its broadcast.
+/// held spenders (`settle`). A status fact saying pending is what asks for its broadcast: the
+/// broadcaster reads it from the fact (plan-host-events.md section 9); the part lists no hand-off.
 fn say(v: *View, txid: [32]u8, fields: []const Entry) !void {
     const name = try facts.txName(v.a, txid);
     if (!try v.emit(name, fields)) return;
     try v.changed.append(v.a, txid);
-    if (std.mem.eql(u8, fields[0].value.text, "pending")) {
-        const version = (try v.latest(name)).?.version;
-        var found = false;
-        for (v.broadcast.items) |h| found = found or std.mem.eql(u8, &h.txid, &txid);
-        if (!found) try v.broadcast.append(v.a, .{ .txid = txid, .version = version });
-    }
     try restateOutputs(v, txid);
 }
 
@@ -443,7 +433,7 @@ fn reexamine(v: *View, txid: [32]u8) !void {
 }
 
 /// A death that no longer holds lifted: a proven spend of the same output makes it lost (unless a
-/// descendant is proven), else pending, its broadcast asked for again.
+/// descendant is proven), else pending (its broadcast asked for again by the status fact).
 fn revive(v: *View, txid: [32]u8) !void {
     if (try conflictOf(v, txid)) |w| {
         if (!try hasProvenDescendant(v, txid)) {
@@ -710,7 +700,7 @@ pub fn follow(a: Allocator, r: Reader, owed: Owed) !Part {
 }
 
 /// A held transaction mined at a height where our best chain no longer proves it: pending, reorged,
-/// linking the header fact now at that height (its broadcast asked for again).
+/// linking the header fact now at that height (its broadcast asked for again by the status fact).
 fn back(v: *View, txid: [32]u8) !void {
     const last = (try read.txFact(v.reader(), v.a, txid)) orelse return;
     if (!std.mem.eql(u8, last.record.getText("status") orelse "", "mined")) return;

@@ -20,8 +20,6 @@ pub const Host = struct {
     versions: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
     blocks: std.StringHashMapUnmanaged([]const u8) = .empty,
     validated: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
-    /// The hand-offs to the broadcaster, in order (each (txid, version) once).
-    handed: std.ArrayList(module.Handoff) = .empty,
     /// The follow-on owed by a header write that landed (the note the Go host writes with it).
     owed: ?module.Owed = null,
     commits: usize = 0,
@@ -160,11 +158,6 @@ pub const Host = struct {
             }
             if (g.value_ptr.items.len > w.base) continue; // the same record already there
             try g.value_ptr.append(h.a, try h.a.dupe(u8, w.cid));
-        }
-        for (p.broadcast) |x| {
-            for (h.handed.items) |y| {
-                if (std.mem.eql(u8, &x.txid, &y.txid) and x.version == y.version) break;
-            } else try h.handed.append(h.a, x);
         }
         h.commits += 1;
     }

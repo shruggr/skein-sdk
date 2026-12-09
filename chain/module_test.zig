@@ -260,9 +260,11 @@ const World = struct {
     fn fact(w: *World, t: Tx) !Value {
         return (try w.h.latest(w.a, try facts.txName(w.a, t.txid))).?.record;
     }
-    fn handed(w: *World, t: Tx) usize {
+    /// The versions of the transaction's status fact saying pending: each is what asks the
+    /// broadcaster for it (it reads the status fact; a part lists no hand-off).
+    fn handed(w: *World, t: Tx) !usize {
         var n: usize = 0;
-        for (w.h.handed.items) |x| n += @intFromBool(std.mem.eql(u8, &x.txid, &t.txid));
+        for (try w.h.said(w.a, t.txid)) |s| n += @intFromBool(std.mem.eql(u8, s, "pending"));
         return n;
     }
 };
@@ -846,7 +848,6 @@ fn expectSamePart(x: module.Part, y: module.Part) !void {
     }
     try std.testing.expectEqual(x.blocks.len, y.blocks.len);
     for (x.blocks, y.blocks) |p, q| try std.testing.expectEqualSlices(u8, p.bytes, q.bytes);
-    try std.testing.expectEqual(x.broadcast.len, y.broadcast.len);
 }
 
 test "headers: block 0 from the network named; extend, attach by height, known skipped; an equal branch ignored, a heavier one replaces; a shorter heavier branch says no header above its tip; refusals" {
@@ -958,8 +959,8 @@ test "a BEEF recorded: its proven parent mined, the child pending and handed on 
     try w.submit(bytes);
     try w.expectWord("mined", m.tx);
     try w.expectWord("pending", c);
-    try std.testing.expectEqual(@as(usize, 1), w.handed(c));
-    try std.testing.expectEqual(@as(usize, 0), w.handed(m.tx));
+    try std.testing.expectEqual(@as(usize, 1), try w.handed(c));
+    try std.testing.expectEqual(@as(usize, 0), try w.handed(m.tx));
     const mf = try w.fact(m.tx);
     try std.testing.expectEqual(@as(u64, m.height), mf.getUint("height").?);
     try std.testing.expectEqualSlices(u8, (try w.h.reader().header(a, m.height)).?.cid, mf.getCid("header").?);
@@ -971,7 +972,7 @@ test "a BEEF recorded: its proven parent mined, the child pending and handed on 
     // The same BEEF again: nothing new written.
     try w.submit(bytes);
     try std.testing.expectEqual(@as(usize, 1), (try w.h.history(a, try facts.txName(a, c.txid))).len);
-    try std.testing.expectEqual(@as(usize, 1), w.handed(c));
+    try std.testing.expectEqual(@as(usize, 1), try w.handed(c));
 
     // Its proof before its header: recorded under its root; still pending.
     const leaves = [_][32]u8{ filler(0x21), c.txid, filler(0x22) };
@@ -1108,7 +1109,7 @@ test "a rejection: the input cascade to held spenders (root, cause), the stateme
     try w.expectWord("mined", t);
     try w.expectWord("pending", u);
     try w.expectWord("pending", v);
-    try std.testing.expectEqual(@as(usize, 2), w.handed(u));
+    try std.testing.expectEqual(@as(usize, 2), try w.handed(u));
     try std.testing.expectEqualStrings("spent", (try w.h.latest(a, try facts.outputName(a, t.txid, 0))).?.record.getText("state").?);
     const proven = (try w.h.reject(a, t.txid, "no")).?;
     try std.testing.expectEqual(@as(u16, 409), proven.status);
@@ -1205,7 +1206,7 @@ test "a reorg: mined goes back to pending (reorged, linking the header now there
     const tf = try w.fact(t);
     try std.testing.expectEqualStrings("reorged", tf.getText("reason").?);
     try std.testing.expectEqualSlices(u8, (try w.h.reader().header(a, h)).?.cid, tf.getCid("header").?);
-    try std.testing.expectEqual(@as(usize, 2), w.handed(t));
+    try std.testing.expectEqual(@as(usize, 2), try w.handed(t));
     // x arrives: not proven on our chain now.
     try w.submit(try beefV2(a, x.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = x } }));
     try w.expectWord("pending", x);
