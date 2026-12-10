@@ -83,9 +83,9 @@ interface skein {
   call: func(program: cid, fn: string, arg: list<u8>) -> result<list<u8>, string>;
 
   /// The instance's event index (shruggr/skein 0.5.0): `query` is dag-cbor
-  /// {name: <a name> | prefix: <a name prefix>, after?: {n, seq, i, thread:
-  /// <cid>}, limit?: <n ≥ 1>, latest?: bool}; the result is dag-cbor [{name,
-  /// place: {n, seq, i, thread}, cid, record}], newest last. A read: the log
+  /// {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?:
+  /// <n ≥ 1>, latest?: bool}; the result is dag-cbor [{name, version: {tick,
+  /// i}, cid, record}], newest last. A read: the log
   /// as it stands before this step's update.
   events: func(query: list<u8>) -> result<list<u8>, string>;
 
@@ -93,7 +93,7 @@ interface skein {
   /// an app with one program — of the calling app is stepped on each fact
   /// named `name` exactly (no prefix) that lands after this step, each a
   /// fresh step at the emitting entry with args {event, box: <the name>, fn,
-  /// place}. Kept when the step ends without error; refused in a kernel call.
+  /// version}. Kept when the step ends without error; refused in a kernel call.
   /// Always a function (skein next): an empty `fn` is refused — to resume this
   /// thread on a fact, `await` its name.
   on: func(name: string, fn: string) -> result<_, string>;

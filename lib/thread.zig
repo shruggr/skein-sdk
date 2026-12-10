@@ -183,9 +183,9 @@ pub const Step = struct {
         return kernel.stateId(name, id);
     }
 
-    /// Look facts up (`kernel.facts`): {name | prefix, after?: place, limit?, latest?} → the rows
-    /// [{name, place: {s, i, thread}, record, id}] (`id` the content's: `Id.fromValue`), newest
-    /// last, the facts this step stated so far included (at the places its write gives them).
+    /// Look facts up (`kernel.facts`): {name | prefix, after?: version, limit?, latest?} → the rows
+    /// [{name, version: {tick, i}, record, id}] (`id` the content's: `Id.fromValue`), newest last,
+    /// the facts this step stated so far included (at the versions its write gives them).
     pub fn facts(s: *Step, query: Value) !Value {
         return kernel.facts(s.a, query);
     }

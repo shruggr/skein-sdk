@@ -34,7 +34,7 @@ pub const Store = struct {
     /// is a no-op.
     keepFn: ?*const fn (ptr: *anyopaque, cid: []const u8) anyerror!void = null,
     /// The kernel's facts (its `events` import, plan-facts-index step 4): the rows a query names, in
-    /// place order — in a step the step's own facts too, in a call what is committed.
+    /// version order — in a step the step's own facts too, in a call what is committed.
     eventsFn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, q: FactQuery) anyerror![]const Fact = null,
     /// A fact (the kernel's `emit`): `{event: <name>, …fields}`, under the app's own name.
     emitFn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, fact: cbor.Value) anyerror!void = null,
@@ -168,7 +168,7 @@ pub const MemStore = struct {
         const self: *MemStore = @ptrCast(@alignCast(ptr));
         var out: std.ArrayList(Fact) = .empty;
         var k = self.fact_rows.items.len;
-        // Newest first when only the last per name is wanted; reversed back to place order below.
+        // Newest first when only the last per name is wanted; reversed back to version order below.
         var seen = std.StringHashMap(void).init(arena);
         if (q.latest) {
             while (k > 0) {
