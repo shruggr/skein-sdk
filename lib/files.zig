@@ -1,13 +1,13 @@
 //! Files from a git tree, for a read row's handler (moved out of shruggr/skein-static
 //! by shruggr/skein#125: serving files is a function any handler calls, not
-//! an app). skein next: the kernel calls a read row's handler with the
-//! request's fields — `path` the route (the kernel cuts a `/@<handle>` off),
-//! `method`, `query`, `headers` — and the row that matched, as stored (`row`;
-//! the fields the row rule does not know, `root` and `index`, are the
-//! handler's own settings, carried in it: kernel-zig dispatch.zig). The
-//! handler picks the tree — its own app's (`app.manifestOf(a,
-//! "<app>").get("tree")`), a head's, any CID — and answers `serve(a, req,
-//! tree, rowOptions(req))`:
+//! an app). skein next: a read row's handler is `fn (r: *sk.Read, req:
+//! sk.Request)` — the request (`path` the route, the kernel cuts a
+//! `/@<handle>` off; `method`, `query`, `headers`) and the row that matched,
+//! as stored (`r.row`; the fields the row rule does not know, `root` and
+//! `index`, are the handler's own settings, carried in it: kernel-zig
+//! dispatch.zig). The handler picks the tree — its own app's
+//! (`app.manifestOf(a, "<app>").get("tree")`), a head's, any CID — and
+//! answers `serve(r.a, r.row, req, tree, rowOptions(r.row))`:
 //!
 //!   a read row  {kind: "read", path: "/", prefix: true, role: "anyone",
 //!                handler: "<app>.<fn>", root?: "www", index?: "index.html"}
@@ -79,10 +79,9 @@ fn notFound(head: bool) Answer {
 }
 
 /// The row's own settings, as the kernel hands them to a read row's handler in
-/// the request's `row`: `root` (default: the tree's top) and `index` (default
+/// its `row`: `root` (default: the tree's top) and `index` (default
 /// `index.html`).
-pub fn rowOptions(req: Value) Options {
-    const row: Value = req.get("row") orelse .null;
+pub fn rowOptions(row: Value) Options {
     return .{
         .root = Value.str(row.get("root")) orelse "",
         .index = Value.str(row.get("index")) orelse DEFAULT_INDEX,
@@ -98,18 +97,17 @@ pub const Options = struct {
 };
 
 /// The answer to `req` (a read row handler's request: `method`, `path` (the
-/// route), `query`, `headers`, `row`) from the git tree `tree` (its CID; null:
-/// there is none, every file is a 404), under `opt.root`. The prefix a path is
-/// taken past is the matched row's (`row`: `prefix`, `path`).
-pub fn serve(a: Allocator, req: Value, tree_cid: ?[]const u8, opt: Options) !Value {
-    const method = Value.str(req.get("method")) orelse "GET";
+/// route), `query`, `headers`) from the git tree `tree` (its CID; null: there
+/// is none, every file is a 404), under `opt.root`. The prefix a path is taken
+/// past is the matched row's (`row`: `prefix`, `path`).
+pub fn serve(a: Allocator, row: Value, req: sk.Request, tree_cid: ?[]const u8, opt: Options) !Value {
+    const method = if (req.method.len == 0) "GET" else req.method;
     const head = eql(u8, method, "HEAD");
     if (!head and !eql(u8, method, "GET")) {
         const r = Answer{ .status = 405, .body = "method not allowed (GET, HEAD)\n", .allow = true };
         return r.value(a);
     }
-    const row: Value = req.get("row") orelse .null;
-    const route = Value.str(req.get("path")) orelse "/";
+    const route = if (req.path.len == 0) "/" else req.path;
     const rest = restOf(route, prefixOf(row)) orelse return notFound(head).value(a);
     const p = (try resolvePath(a, opt.root, rest)) orelse return notFound(head).value(a);
     const tree = tree_cid orelse return notFound(head).value(a);
@@ -121,8 +119,7 @@ pub fn serve(a: Allocator, req: Value, tree_cid: ?[]const u8, opt: Options) !Val
         const bare_prefix = rest.len == 0 and prefixOf(row) != null and !std.mem.endsWith(u8, route, "/");
         if (!p.dir or bare_prefix) {
             // The directory without its `/`: relative links would resolve against the parent.
-            const query = Value.str(req.get("query")) orelse "";
-            const r = Answer{ .status = 301, .location = try slashLocation(a, route, query) };
+            const r = Answer{ .status = 301, .location = try slashLocation(a, route, req.query) };
             return r.value(a);
         }
         const ix = (try resolvePath(a, "", opt.index)) orelse return notFound(head).value(a);
@@ -134,7 +131,7 @@ pub fn serve(a: Allocator, req: Value, tree_cid: ?[]const u8, opt: Options) !Val
 
     const etag = try std.mem.concat(a, u8, &.{ "\"", try cbor.cidm.format(a, e.cid), "\"" });
     const ctype = contentType(name);
-    if (matches(etag, headerOf(req.get("headers"), "if-none-match"))) {
+    if (matches(etag, sk.header(req.headers, "if-none-match"))) {
         const r = Answer{ .status = 304, .type = ctype, .etag = etag };
         return r.value(a);
     }
@@ -142,13 +139,6 @@ pub fn serve(a: Allocator, req: Value, tree_cid: ?[]const u8, opt: Options) !Val
     const body = gitBlob(bytes) orelse return sk.report("the tree names an object that is not a git blob");
     const r = Answer{ .status = 200, .type = ctype, .body = if (head) "" else body, .etag = etag };
     return r.value(a);
-}
-
-fn headerOf(m: ?Value, name: []const u8) ?[]const u8 {
-    const v = m orelse return null;
-    if (v != .map) return null;
-    for (v.map) |x| if (std.ascii.eqlIgnoreCase(x.key, name)) return Value.str(x.value);
-    return null;
 }
 
 /// Whether `If-None-Match` (a list of entity tags, weak or strong, or `*`) names `etag`.
@@ -467,21 +457,16 @@ test "a row's settings: root and index, with defaults" {
     try m.put("prefix", .{ .bool = true });
     try m.put("root", cbor.string("www"));
     try m.put("index", cbor.string("home.html"));
-    var r = cbor.MapBuilder.init(a);
-    try r.put("path", cbor.string("/a.css"));
-    try r.put("row", m.value());
-    const o = rowOptions(r.value());
+    const o = rowOptions(m.value());
     try testing.expectEqualStrings("www", o.root);
     try testing.expectEqualStrings("home.html", o.index);
     // A row naming neither: the defaults.
     var bare = cbor.MapBuilder.init(a);
     try bare.put("path", cbor.string("/"));
-    var r2 = cbor.MapBuilder.init(a);
-    try r2.put("row", bare.value());
-    const b = rowOptions(r2.value());
+    const b = rowOptions(bare.value());
     try testing.expectEqualStrings("", b.root);
     try testing.expectEqualStrings(DEFAULT_INDEX, b.index);
-    // The old shape's `match` is not read.
+    // A `match` (the old shape's) is not read.
     var old = cbor.MapBuilder.init(a);
     try old.put("match", m.value());
     try testing.expectEqualStrings("", rowOptions(old.value()).root);
