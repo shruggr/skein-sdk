@@ -1,13 +1,15 @@
-//! Files from a git tree, for a read row's handler (moved out of shruggr/skein-static
+//! Files by path, for a read row's handler (moved out of shruggr/skein-static
 //! by shruggr/skein#125: serving files is a function any handler calls, not
 //! an app). skein next: a read row's handler is `fn (r: *sk.Read, req:
 //! sk.Request)` — the request (`path` the route, the kernel cuts a
 //! `/@<handle>` off; `method`, `query`, `headers`) and the row that matched,
 //! as stored (`r.row`; the fields the row rule does not know, `root` and
 //! `index`, are the handler's own settings, carried in it: kernel-zig
-//! dispatch.zig). The handler picks the tree — its own app's
-//! (`app.manifestOf(a, "<app>").get("tree")`), a head's, any CID — and
-//! answers `serve(r.a, r.row, req, tree, rowOptions(r.row))`:
+//! dispatch.zig). The handler names the directory it serves from by path —
+//! its own app's install (`"<app>/app"`), or a head of its own — and answers
+//! `serve(r, r.row, req, "<app>/app", rowOptions(r.row))`; the files are read
+//! through the context's `read` and `list` (runtime stage B: no tree is
+//! walked in the app, no block opened by its hash):
 //!
 //!   a read row  {kind: "read", path: "/", prefix: true, role: "anyone",
 //!                handler: "<app>.<fn>", root?: "www", index?: "index.html"}
@@ -16,25 +18,26 @@
 //! The path served is the route past the row's prefix (`row.path` when
 //! `row.prefix` is true; an exact row serves its root), percent-decoded,
 //! split on `/`; empty and `.` segments are dropped. `root` (default: the
-//! tree's top) and the path are both in the tree; a `..` segment, a NUL, or
-//! a bad escape is a 404 (nothing is served from outside the root). A path
-//! ending in `/` names a directory: its `index` (default `index.html`); so
-//! does an exact row whose root is a directory. A directory named without
-//! the `/` (the bare prefix too) is a 301 to the same path with it, as a
-//! RELATIVE reference (its last segment and `/`, the query kept): the
-//! handler sees only the route, so a relative Location is right under a
-//! host name and under a `/@<handle>` mount alike. A root that is a file
-//! serves that file at the row itself (`{path: "/favicon.ico", root:
-//! "www/favicon.ico"}`). Only regular files are served (not links or
-//! submodules).
+//! directory's top) and the path are both under the directory served; a `..`
+//! segment, a NUL, or a bad escape is a 404 (nothing is served from outside
+//! the root). A path ending in `/` names a directory: its `index` (default
+//! `index.html`); so does an exact row whose root is a directory. A directory
+//! named without the `/` (the bare prefix too) is a 301 to the same path with
+//! it, as a RELATIVE reference (its last segment and `/`, the query kept): the
+//! handler sees only the route, so a relative Location is right under a host
+//! name and under a `/@<handle>` mount alike. A root that is a file serves
+//! that file at the row itself (`{path: "/favicon.ico", root:
+//! "www/favicon.ico"}`). Only regular files are served (a listing names files
+//! and directories only).
 //!
-//!   GET/HEAD → 200 {type: by extension, body: the blob (HEAD: none), headers: {etag, cache-control: no-cache}}
+//!   GET/HEAD → 200 {type: by extension, body: the file (HEAD: none), headers: {etag, cache-control: no-cache}}
 //!              304 when `If-None-Match` names the ETag (or `*`)
 //!              404 no such file; 405 any other method (`Allow: GET, HEAD`)
-//! The ETag is the blob's CID (git-raw, sha1) in quotes: the same bytes
-//! answer the same ETag in any instance and any tree. (skein next keeps only
-//! the headers a request signs, so `If-None-Match` does not reach a handler
-//! there today: the 304 is answered only where a host hands that header in.)
+//! The ETag is the SHA-256 of the file's bytes, hex, in quotes (E8: data the
+//! handler computed, not a store hash): the same bytes answer the same ETag
+//! in any instance and any directory. (skein next keeps only the headers a
+//! request signs, so `If-None-Match` does not reach a handler there today: the
+//! 304 is answered only where a host hands that header in.)
 const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
@@ -59,7 +62,7 @@ const Answer = struct {
         var h = cbor.MapBuilder.init(a);
         if (r.etag) |e| {
             try h.put("etag", cbor.string(e));
-            // The ETag is the blob's CID: a revalidation is one cheap 304, so caches (a browser, a CDN in
+            // The ETag names the bytes: a revalidation is one cheap 304, so caches (a browser, a CDN in
             // front of the host) keep nothing stale — without this a CDN applies its own default lifetime.
             try h.put("cache-control", cbor.string("no-cache"));
         }
@@ -79,8 +82,8 @@ fn notFound(head: bool) Answer {
 }
 
 /// The row's own settings, as the kernel hands them to a read row's handler in
-/// its `row`: `root` (default: the tree's top) and `index` (default
-/// `index.html`).
+/// its `row`: `root` (default: the served directory's top) and `index`
+/// (default `index.html`).
 pub fn rowOptions(row: Value) Options {
     return .{
         .root = Value.str(row.get("root")) orelse "",
@@ -88,19 +91,22 @@ pub fn rowOptions(row: Value) Options {
     };
 }
 
-/// Where in the tree a request is served from.
+/// Where under the served directory a request is served from.
 pub const Options = struct {
-    /// A path in the tree: a directory, or a single file for an exact row ("" the tree's top).
+    /// A path under it: a directory, or a single file for an exact row ("" its top).
     root: []const u8 = "",
     /// A directory's file.
     index: []const u8 = DEFAULT_INDEX,
 };
 
 /// The answer to `req` (a read row handler's request: `method`, `path` (the
-/// route), `query`, `headers`) from the git tree `tree` (its CID; null: there
-/// is none, every file is a 404), under `opt.root`. The prefix a path is taken
-/// past is the matched row's (`row`: `prefix`, `path`).
-pub fn serve(a: Allocator, row: Value, req: sk.Request, tree_cid: ?[]const u8, opt: Options) !Value {
+/// route), `query`, `headers`) from the directory at path `dir` ("<app>/app":
+/// an app's install; "" names none, every file is a 404), under `opt.root`,
+/// read through `c` (a context: `c.a`, `c.read`, `c.list`, as `*sk.Read` has
+/// them). The prefix a path is taken past is the matched row's (`row`:
+/// `prefix`, `path`).
+pub fn serve(c: anytype, row: Value, req: sk.Request, dir: []const u8, opt: Options) !Value {
+    const a = c.a;
     const method = if (req.method.len == 0) "GET" else req.method;
     const head = eql(u8, method, "HEAD");
     if (!head and !eql(u8, method, "GET")) {
@@ -110,11 +116,14 @@ pub fn serve(a: Allocator, row: Value, req: sk.Request, tree_cid: ?[]const u8, o
     const route = if (req.path.len == 0) "/" else req.path;
     const rest = restOf(route, prefixOf(row)) orelse return notFound(head).value(a);
     const p = (try resolvePath(a, opt.root, rest)) orelse return notFound(head).value(a);
-    const tree = tree_cid orelse return notFound(head).value(a);
+    if (dir.len == 0) return notFound(head).value(a);
 
-    var e = (try lookup(a, tree, p.segs)) orelse return notFound(head).value(a);
+    var path = try joinPath(a, dir, p.segs);
     var name = if (p.segs.len > 0) p.segs[p.segs.len - 1] else "";
-    if (isDir(e.mode)) {
+    var bytes = try c.read(path);
+    if (bytes == null) {
+        // No file there: a directory, or nothing.
+        _ = (try c.list(path)) orelse return notFound(head).value(a);
         // Not for an exact route (its path is the only one it answers).
         const bare_prefix = rest.len == 0 and prefixOf(row) != null and !std.mem.endsWith(u8, route, "/");
         if (!p.dir or bare_prefix) {
@@ -123,22 +132,39 @@ pub fn serve(a: Allocator, row: Value, req: sk.Request, tree_cid: ?[]const u8, o
             return r.value(a);
         }
         const ix = (try resolvePath(a, "", opt.index)) orelse return notFound(head).value(a);
-        e = (try lookup(a, e.cid, ix.segs)) orelse return notFound(head).value(a);
+        path = try joinPath(a, path, ix.segs);
         name = opt.index;
+        bytes = (try c.read(path)) orelse return notFound(head).value(a);
     } else if (rest.len > 0 and p.dir) return notFound(head).value(a); // a file named as a directory
     // (An exact route, or the bare prefix, whose root is a file serves that file.)
-    if (!isFile(e.mode)) return notFound(head).value(a);
+    const body = bytes.?;
 
-    const etag = try std.mem.concat(a, u8, &.{ "\"", try cbor.cidm.format(a, e.cid), "\"" });
+    const etag = try etagOf(a, body);
     const ctype = contentType(name);
     if (matches(etag, sk.header(req.headers, "if-none-match"))) {
         const r = Answer{ .status = 304, .type = ctype, .etag = etag };
         return r.value(a);
     }
-    const bytes = try sk.getBytes(a, e.cid);
-    const body = gitBlob(bytes) orelse return sk.report("the tree names an object that is not a git blob");
     const r = Answer{ .status = 200, .type = ctype, .body = if (head) "" else body, .etag = etag };
     return r.value(a);
+}
+
+/// The ETag of a file's bytes: their SHA-256, hex, in quotes.
+pub fn etagOf(a: Allocator, bytes: []const u8) ![]u8 {
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &h, .{});
+    return std.fmt.allocPrint(a, "\"{s}\"", .{std.fmt.bytesToHex(h, .lower)});
+}
+
+/// `dir` and the segments as one path ("accounts/app" + [www, a.css] → "accounts/app/www/a.css").
+fn joinPath(a: Allocator, dir: []const u8, segs: []const []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, std.mem.trimEnd(u8, dir, "/"));
+    for (segs) |seg| {
+        try out.append(a, '/');
+        try out.appendSlice(a, seg);
+    }
+    return out.items;
 }
 
 /// Whether `If-None-Match` (a list of entity tags, weak or strong, or `*`) names `etag`.
@@ -184,13 +210,13 @@ pub fn restOf(route: []const u8, prefix: ?[]const u8) ?[]const u8 {
 }
 
 pub const Resolved = struct {
-    /// The tree path's segments, root's first.
+    /// The path's segments under the served directory, root's first.
     segs: []const []const u8,
     /// The request named a directory (it ended in `/`, or was empty).
     dir: bool,
 };
 
-/// `root` and the percent-decoded `rest` as one path in the tree; null when
+/// `root` and the percent-decoded `rest` as one path under the served directory; null when
 /// either escapes (a `..` segment), holds a NUL, or has a bad `%` escape.
 pub fn resolvePath(a: Allocator, root: []const u8, rest: []const u8) !?Resolved {
     var segs: std.ArrayList([]const u8) = .empty;
@@ -206,7 +232,7 @@ fn appendSegments(a: Allocator, segs: *std.ArrayList([]const u8), path: []const 
         const seg = if (decode) (try percentDecode(a, raw)) orelse return false else raw;
         if (seg.len == 0 or eql(u8, seg, ".")) continue;
         if (eql(u8, seg, "..")) return false;
-        // A decoded `/` or NUL is not part of a name in a git tree.
+        // A decoded `/` or NUL is not part of a file's name.
         if (std.mem.indexOfAny(u8, seg, "/\x00") != null) return false;
         try segs.append(a, seg);
     }
@@ -230,38 +256,6 @@ pub fn percentDecode(a: Allocator, s: []const u8) !?[]const u8 {
         i += 3;
     }
     return out[0..o];
-}
-
-// ---------------------------------------------------------------- the tree
-
-fn isDir(mode: []const u8) bool {
-    return eql(u8, mode, "40000");
-}
-
-fn isFile(mode: []const u8) bool {
-    return eql(u8, mode, "100644") or eql(u8, mode, "100755");
-}
-
-/// The entry at `segs` under `tree` (no segments: the tree itself); null when missing.
-fn lookup(a: Allocator, tree: []const u8, segs: []const []const u8) !?sk.TreeEntry {
-    var e = sk.TreeEntry{ .mode = "40000", .name = "", .cid = tree };
-    for (segs) |seg| {
-        if (!isDir(e.mode)) return null;
-        e = for (try sk.readTree(a, e.cid)) |x| {
-            if (eql(u8, x.name, seg)) break x;
-        } else return null;
-    }
-    return e;
-}
-
-/// A git blob's content, after its header "blob <len>\0".
-fn gitBlob(obj: []const u8) ?[]const u8 {
-    const nul = std.mem.indexOfScalar(u8, obj, 0) orelse return null;
-    const h = obj[0..nul];
-    if (!std.mem.startsWith(u8, h, "blob ")) return null;
-    const n = std.fmt.parseInt(usize, h[5..], 10) catch return null;
-    if (n != obj.len - nul - 1) return null;
-    return obj[nul + 1 ..];
 }
 
 // ---------------------------------------------------------------- content types
@@ -441,12 +435,6 @@ test "If-None-Match" {
     try testing.expect(!matches(e, "bafyx"));
 }
 
-test "a git blob's content" {
-    try testing.expectEqualStrings("hi\n", gitBlob("blob 3\x00hi\n").?);
-    try testing.expect(gitBlob("blob 4\x00hi\n") == null);
-    try testing.expect(gitBlob("tree 3\x00hi\n") == null);
-}
-
 test "a row's settings: root and index, with defaults" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -473,4 +461,96 @@ test "a row's settings: root and index, with defaults" {
     const d = rowOptions(.null);
     try testing.expectEqualStrings("", d.root);
     try testing.expectEqualStrings(DEFAULT_INDEX, d.index);
+}
+
+/// A context serving a fixed set of files (path → bytes) under "site/app"; a directory is any path
+/// some file lies under.
+const Stub = struct {
+    a: Allocator,
+    files: []const [2][]const u8,
+    reads: usize = 0,
+
+    pub fn read(s: *Stub, path: []const u8) !?[]u8 {
+        s.reads += 1;
+        for (s.files) |f| if (eql(u8, f[0], path)) return try s.a.dupe(u8, f[1]);
+        return null;
+    }
+    pub fn list(s: *Stub, path: []const u8) !?[]sk.DirEntry {
+        var out: std.ArrayList(sk.DirEntry) = .empty;
+        for (s.files) |f| if (f[0].len > path.len + 1 and std.mem.startsWith(u8, f[0], path) and f[0][path.len] == '/') {
+            const tail = f[0][path.len + 1 ..];
+            const end = std.mem.indexOfScalar(u8, tail, '/');
+            try out.append(s.a, .{ .name = tail[0 .. end orelse tail.len], .kind = if (end != null) .dir else .file, .size = f[1].len });
+        };
+        return if (out.items.len == 0) null else out.items;
+    }
+};
+
+fn rowOf(a: Allocator, path: []const u8, prefix: bool, root: ?[]const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("kind", cbor.string("read"));
+    try m.put("path", cbor.string(path));
+    if (prefix) try m.put("prefix", .{ .bool = true });
+    if (root) |r| try m.put("root", cbor.string(r));
+    return m.value();
+}
+
+fn get(path: []const u8, query: []const u8, headers: []const sk.Header) sk.Request {
+    return .{ .method = "GET", .path = path, .query = query, .headers = headers, .body = "", .sender = null, .passed = &.{} };
+}
+
+test "serve: files by path under the served directory — 200 with its type and the SHA-256 ETag, a directory's index, 301 without the `/`, 404, 304, HEAD, 405" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = Stub{ .a = a, .files = &.{
+        .{ "site/app/www/index.html", "<h1>home</h1>" },
+        .{ "site/app/www/css/a.css", "body{}" },
+        .{ "site/app/www/docs/index.html", "docs" },
+        .{ "site/app/www/favicon.ico", "ico" },
+        .{ "site/app/etc/app.json", "{}" },
+    } };
+    const row = try rowOf(a, "/", true, "www");
+    const opt = rowOptions(row);
+    const ok = try serve(&s, row, get("/css/a.css", "", &.{}), "site/app", opt);
+    try testing.expectEqual(@as(i128, 200), ok.get("status").?.int);
+    try testing.expectEqualStrings("text/css; charset=utf-8", ok.get("type").?.string);
+    try testing.expectEqualStrings("body{}", ok.get("body").?.bytes);
+    // The ETag: SHA-256 of the bytes, hex, quoted (no store hash).
+    const etag = ok.get("headers").?.get("etag").?.string;
+    try testing.expectEqualStrings(try etagOf(a, "body{}"), etag);
+    try testing.expectEqualStrings("\"7c98040a541657584690ae2a1cc3b42a8b53b159cc60c5d3abbfecbaeac6c94a\"", etag);
+    try testing.expectEqualStrings("no-cache", ok.get("headers").?.get("cache-control").?.string);
+    // A directory with its `/`: its index; the root itself.
+    try testing.expectEqualStrings("docs", (try serve(&s, row, get("/docs/", "", &.{}), "site/app", opt)).get("body").?.bytes);
+    const home = try serve(&s, row, get("/", "", &.{}), "site/app", opt);
+    try testing.expectEqualStrings("<h1>home</h1>", home.get("body").?.bytes);
+    try testing.expectEqualStrings("text/html; charset=utf-8", home.get("type").?.string);
+    // A directory without its `/`: 301, relative.
+    const moved = try serve(&s, row, get("/docs", "?x=1", &.{}), "site/app", opt);
+    try testing.expectEqual(@as(i128, 301), moved.get("status").?.int);
+    try testing.expectEqualStrings("docs/?x=1", moved.get("headers").?.get("location").?.string);
+    // None: 404; outside the root: 404 (the manifest beside www is not served).
+    try testing.expectEqual(@as(i128, 404), (try serve(&s, row, get("/nope.html", "", &.{}), "site/app", opt)).get("status").?.int);
+    try testing.expectEqual(@as(i128, 404), (try serve(&s, row, get("/../etc/app.json", "", &.{}), "site/app", opt)).get("status").?.int);
+    try testing.expectEqual(@as(i128, 404), (try serve(&s, row, get("/css/a.css/", "", &.{}), "site/app", opt)).get("status").?.int);
+    try testing.expectEqual(@as(i128, 404), (try serve(&s, row, get("/css/a.css", "", &.{}), "", opt)).get("status").?.int);
+    // If-None-Match naming the ETag: 304, no body.
+    const nm = try serve(&s, row, get("/css/a.css", "", &.{.{ .name = "If-None-Match", .value = etag }}), "site/app", opt);
+    try testing.expectEqual(@as(i128, 304), nm.get("status").?.int);
+    try testing.expectEqualStrings("", nm.get("body").?.bytes);
+    try testing.expectEqualStrings(etag, nm.get("headers").?.get("etag").?.string);
+    // HEAD: the headers, no body; another method: 405.
+    var hd = get("/css/a.css", "", &.{});
+    hd.method = "HEAD";
+    const hr = try serve(&s, row, hd, "site/app", opt);
+    try testing.expectEqual(@as(i128, 200), hr.get("status").?.int);
+    try testing.expectEqualStrings("", hr.get("body").?.bytes);
+    hd.method = "POST";
+    try testing.expectEqual(@as(i128, 405), (try serve(&s, row, hd, "site/app", opt)).get("status").?.int);
+    // An exact row whose root is a file serves that file at the row itself.
+    const fav = try rowOf(a, "/favicon.ico", false, "www/favicon.ico");
+    const f = try serve(&s, fav, get("/favicon.ico", "", &.{}), "site/app", rowOptions(fav));
+    try testing.expectEqualStrings("ico", f.get("body").?.bytes);
+    try testing.expectEqualStrings("image/x-icon", f.get("type").?.string);
 }

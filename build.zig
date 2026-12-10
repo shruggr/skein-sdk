@@ -8,16 +8,16 @@
 //   mst        Merkle search trees over dag-cbor blocks (imports cbor, cid)    src/mst.zig
 //   bsvz       the BSV library (opldotdev/bsvz, build.zig.zon): keys, signatures,
 //              the BRC-100 ProtoWallet, hashes, transactions
-//   sk         the preview1 `skein` imports and the helpers over them; the     lib/sk.zig
-//              step model (sk.program, sk.Class, the arrival, the verdict:     lib/thread.zig
-//              thread.zig) and a thread's fields codec (fields.zig)            lib/fields.zig
+//   sk         the preview1 `skein` imports; the step model (sk.program,     lib/sk.zig
+//              sk.Class, the arrival, the verdict) with every kernel call a    lib/thread.zig
+//              method of the context (thread.zig); the fields codec            lib/fields.zig
 //   dagjson    dag-json (imports cbor)                                         lib/dagjson.zig
 //   message    the mail record: its shape; a claim's or a provider's signature lib/message.zig
 //              (imports cbor, bsvz)
 //   inscription script ops as go-sdk's ReadOp reads them, and the 1Sat `ord`   lib/inscription.zig
 //              envelope (std only; moved from skein-1color brc161/brc162)
-//   files      files from a git tree for a read row's handler: paths, index, lib/files.zig
-//              301, ETag/304, content types, 404/405 (imports cbor, sk;
+//   files      files by path for a read row's handler: paths, index, 301,  lib/files.zig
+//              ETag/304, content types, 404/405 (imports cbor, sk;
 //              shruggr/skein#125, moved out of skein-static)
 //   signer     key work through the signer app (shruggr/skein-signer): the     lib/signer.zig
 //              names a request is called under (level + protocol), launching
@@ -25,7 +25,7 @@
 //              brc100)
 //   brc100     the BRC-100 wire: request and result frames, the frame of each lib/brc100.zig
 //              key operation bsvz's ProtoWallet asks for (imports bsvz)
-//   app        an app's root head `<app>/app` and its installed manifest       lib/app.zig
+//   app        an app's installed manifest, `<app>/app/etc/app.json` by path  lib/app.zig
 //              (imports cbor, sk, dagjson)
 //   cabi       malloc/realloc/free/abort/strlen for wit-bindgen's C bindings   wit/zig/cabi.zig
 //   skein_wit  the `skein` calls over the WIT interface, for a component       wit/zig/skein_wit.zig

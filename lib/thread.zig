@@ -7,7 +7,7 @@
 //! fields (zeroed on the first step, `start`) and the arrival, runs the method and writes
 //! `{fields, next}`. A wait names the threads and the method that runs once all of them are at rest,
 //! with their outcomes in the wait's order (`continuation`). A check answers a Verdict; a read row's
-//! function answers {status, type?, headers?, body}; a call (app to app) answers a value.
+//! function answers {status, type?, headers?, body}; a called function (app to app) answers a value.
 //!
 //!   pub fn main() u8 {
 //!       return sk.program(.{
@@ -21,7 +21,18 @@
 //!   methods: fn (*F, sk.Arrival, *sk.Step) anyerror!sk.Next
 //!   checks:  fn (*sk.Check, sk.CheckInput) anyerror!sk.Verdict
 //!   reads:   fn (*sk.Read, sk.Request) anyerror!sk.Value
-//!   calls:   fn (sk.Allocator, sk.Value) anyerror!sk.Value   (the whole call input)
+//!   calls:   fn (*sk.Call, sk.Value) anyerror!sk.Value   (the argument, decoded)
+//!
+//! Every kernel call is a method of the context a function is handed (runtime stage B, E10): a step
+//! (`Step`) and a called function (`Call`) state facts, look facts up, read and write files by path
+//! and call other apps' functions; a check (`Check`) and a read row (`Read`) look up, read and call,
+//! and write nothing (they have no such method). Nothing an app is handed or answered is a hash it
+//! could open: files come by path (`read`, `list`), facts by name (`facts`), functions by
+//! "<app>.<fn>" (`call`).
+//!
+//! A name is one program's check, read or called function, never two of them (checked at compile
+//! time): a call made inside a check or a read carries that kind's flag, and the callee's table is
+//! told by the name.
 //!
 //! A returned error ends the run: its message (sk.errorText) on stderr, exit 1. The kernel records
 //! the step `failed`, landing nothing.
@@ -95,7 +106,12 @@ pub const Next = union(enum) {
     wait: struct { threads: []const ThreadId, method: []const u8 },
 };
 
-/// What a method may do beside its fields: launch, end, draw random bytes.
+/// One entry of a directory (`list`): a file or a directory directly under it; `size` a file's
+/// length in bytes (0 for a directory).
+pub const DirEntry = struct { name: []const u8, kind: enum { file, dir }, size: u64 };
+
+/// What a method may do beside its fields: launch, end, draw random bytes; state facts, look facts
+/// up, read and write files, call another app's function.
 pub const Step = struct {
     a: Allocator,
     self: Self,
@@ -104,9 +120,7 @@ pub const Step = struct {
     /// on `value` (a cbor.Value, or any type `fields` encodes): its `start` runs once this step's
     /// write lands, with `{launched: {value}}`.
     pub fn launch(s: *Step, class: []const u8, value: anytype) !ThreadId {
-        const bytes = try cbor.encode(s.a, try fields.toValue(s.a, value));
-        const c = try sk.result(s.a, sk.raw.launch, .{ class.ptr, n32(class.len), bytes.ptr, n32(bytes.len) });
-        return ThreadId.fromCid(c) orelse sk.report("launch: the kernel answered no thread id");
+        return kernel.launch(s.a, class, value);
     }
 
     /// End the step waiting on `threads` (copied): `method` runs once all of them are at rest.
@@ -123,6 +137,56 @@ pub const Step = struct {
     pub fn random(s: *Step, out: []u8) void {
         _ = s;
         _ = std.os.wasi.random_get(out.ptr, out.len);
+    }
+
+    /// State a fact: `fact` a map {event: "<app>/…", …fields}, under this app's own name. It lands
+    /// with the step's write, or not at all (a failed step); nothing comes back.
+    pub fn state(s: *Step, fact: Value) !void {
+        return kernel.state(s.a, fact);
+    }
+
+    /// Look facts up (`kernel.facts`): {name | prefix, after?: place, limit?, latest?} → the rows
+    /// [{name, place: {s, i, thread}, record}], newest last, the facts this step stated so far
+    /// included (at the places its write gives them).
+    pub fn facts(s: *Step, query: Value) !Value {
+        return kernel.facts(s.a, query);
+    }
+
+    /// A file's bytes by a path whose first part names a head ("accounts/app/www/index.html"); this
+    /// step's own earlier writes seen. Null: no file there.
+    pub fn read(s: *Step, path: []const u8) !?[]u8 {
+        return kernel.read(s.a, path);
+    }
+
+    /// A directory's entries by path, as `read`. Null: no directory there.
+    pub fn list(s: *Step, dir: []const u8) !?[]DirEntry {
+        return kernel.list(s.a, dir);
+    }
+
+    /// Write a file at `path`: "<this app>/<head>/<file path…>". The kernel makes the folders; the
+    /// file lands with the step's write (the head `<app>/<head>` moves), or not at all.
+    pub fn write(s: *Step, path: []const u8, bytes: []const u8) !void {
+        _ = s;
+        return kernel.write(path, bytes);
+    }
+
+    /// Remove the file at `path` (under this app's name, as `write`).
+    pub fn remove(s: *Step, path: []const u8) !void {
+        _ = s;
+        return kernel.remove(path);
+    }
+
+    /// Call another app's function `ref` ("<app>.<fn>", or "<app>.<role>.<fn>") with `arg` (a
+    /// cbor.Value, or any type `fields` encodes): its answer. It runs inside this step, and what it
+    /// states and writes lands with the step.
+    pub fn call(s: *Step, ref: []const u8, arg: anytype) !Value {
+        return kernel.call(s.a, ref, null, arg);
+    }
+
+    /// The same call stating `name`: the kernel runs it only when this app is approved to call the
+    /// callee's app under that exact name (the grants' `calls`).
+    pub fn callAs(s: *Step, ref: []const u8, name: []const u8, arg: anytype) !Value {
+        return kernel.call(s.a, ref, name, arg);
     }
 };
 
@@ -161,8 +225,29 @@ pub fn Class(comptime F: type, comptime methods: anytype) type {
     };
 }
 
-/// A check's context: the instance.
-pub const Check = struct { a: Allocator, self: Self };
+/// A check's context: the instance. It looks up, reads and calls; it writes nothing.
+pub const Check = struct {
+    a: Allocator,
+    self: Self,
+
+    /// As `Step.facts` (with `source` in the query: that source's facts, [{name, version, cid,
+    /// record}], until the chain stage).
+    pub fn facts(c: *Check, query: Value) !Value {
+        return kernel.facts(c.a, query);
+    }
+    /// As `Step.read`, over the committed state.
+    pub fn read(c: *Check, path: []const u8) !?[]u8 {
+        return kernel.read(c.a, path);
+    }
+    /// As `Step.list`, over the committed state.
+    pub fn list(c: *Check, dir: []const u8) !?[]DirEntry {
+        return kernel.list(c.a, dir);
+    }
+    /// As `Step.call`: the callee writes nothing either.
+    pub fn call(c: *Check, ref: []const u8, arg: anytype) !Value {
+        return kernel.call(c.a, ref, null, arg);
+    }
+};
 
 /// What a check is handed: a request row's request (no `passed`: checks run before the handler), or
 /// an event row's firing.
@@ -181,8 +266,160 @@ pub const Refuse = struct { status: u16, code: ?[]const u8 = null, reason: []con
 /// A check's answer: pass, handing `value` on to the handler (`passed`), or refuse.
 pub const Verdict = union(enum) { pass: ?Value, refuse: Refuse };
 
-/// A read row's context: the instance and the row.
-pub const Read = struct { a: Allocator, self: Self, row: Value };
+/// A read row's context: the instance and the row. It looks up, reads and calls; it writes nothing.
+pub const Read = struct {
+    a: Allocator,
+    self: Self,
+    row: Value,
+
+    /// As `Check.facts`.
+    pub fn facts(r: *Read, query: Value) !Value {
+        return kernel.facts(r.a, query);
+    }
+    /// As `Check.read`.
+    pub fn read(r: *Read, path: []const u8) !?[]u8 {
+        return kernel.read(r.a, path);
+    }
+    /// As `Check.list`.
+    pub fn list(r: *Read, dir: []const u8) !?[]DirEntry {
+        return kernel.list(r.a, dir);
+    }
+    /// As `Check.call`.
+    pub fn call(r: *Read, ref: []const u8, arg: anytype) !Value {
+        return kernel.call(r.a, ref, null, arg);
+    }
+};
+
+/// A called function's context (`fn (c: *sk.Call, arg: sk.Value) anyerror!sk.Value`): it runs
+/// inside its caller's step (or check, or read), answers at once and cannot wait; what it states and
+/// writes lands with that step, under this app's name (the kernel refuses a write when the caller is
+/// a check or a read). It may start work and answer the thread as a value. `as`: the name the call
+/// was made under, as the kernel checked it; null for an unnamed call.
+pub const Call = struct {
+    a: Allocator,
+    self: Self,
+    as: ?[]const u8 = null,
+
+    /// As `Step.launch`.
+    pub fn launch(c: *Call, class: []const u8, value: anytype) !ThreadId {
+        return kernel.launch(c.a, class, value);
+    }
+    /// As `Step.random`.
+    pub fn random(c: *Call, out: []u8) void {
+        _ = c;
+        _ = std.os.wasi.random_get(out.ptr, out.len);
+    }
+    /// As `Step.state`.
+    pub fn state(c: *Call, fact: Value) !void {
+        return kernel.state(c.a, fact);
+    }
+    /// As `Step.facts`.
+    pub fn facts(c: *Call, query: Value) !Value {
+        return kernel.facts(c.a, query);
+    }
+    /// As `Step.read`.
+    pub fn read(c: *Call, path: []const u8) !?[]u8 {
+        return kernel.read(c.a, path);
+    }
+    /// As `Step.list`.
+    pub fn list(c: *Call, dir: []const u8) !?[]DirEntry {
+        return kernel.list(c.a, dir);
+    }
+    /// As `Step.write`.
+    pub fn write(c: *Call, path: []const u8, bytes: []const u8) !void {
+        _ = c;
+        return kernel.write(path, bytes);
+    }
+    /// As `Step.remove`.
+    pub fn remove(c: *Call, path: []const u8) !void {
+        _ = c;
+        return kernel.remove(path);
+    }
+    /// As `Step.call`.
+    pub fn call(c: *Call, ref: []const u8, arg: anytype) !Value {
+        return kernel.call(c.a, ref, null, arg);
+    }
+    /// As `Step.callAs`.
+    pub fn callAs(c: *Call, ref: []const u8, name: []const u8, arg: anytype) !Value {
+        return kernel.call(c.a, ref, name, arg);
+    }
+
+    /// Key work (design section 6): a BRC-100 request frame (8, 11, 12, 13, 15) → the identity of
+    /// the signing thread the kernel launches for it when the step ends; the host answers it, the
+    /// kernel checks the answer where it can. Only the holder of the kernel service `signer` (the
+    /// signer app) may; every other program asks the signer app (lib/signer.zig) and waits on the
+    /// thread. Refused in a check and a read.
+    pub fn sign(c: *Call, frame: []const u8) !ThreadId {
+        const t = try sk.result(c.a, sk.raw.sign, .{ frame.ptr, n32(frame.len) });
+        return ThreadId.fromCid(t) orelse sk.report("sign: the kernel answered no thread id");
+    }
+};
+
+/// The kernel calls behind the contexts' methods (the raw imports, sk.raw).
+const kernel = struct {
+    fn launch(a: Allocator, class: []const u8, value: anytype) !ThreadId {
+        const bytes = try cbor.encode(a, try fields.toValue(a, value));
+        const c = try sk.result(a, sk.raw.launch, .{ class.ptr, n32(class.len), bytes.ptr, n32(bytes.len) });
+        return ThreadId.fromCid(c) orelse sk.report("launch: the kernel answered no thread id");
+    }
+
+    fn state(a: Allocator, fact: Value) !void {
+        const bytes = try cbor.encode(a, fact);
+        if (sk.raw.state(bytes.ptr, n32(bytes.len)) < 0) return sk.failed();
+    }
+
+    fn facts(a: Allocator, query: Value) !Value {
+        const q = try cbor.encode(a, query);
+        return cbor.decode(a, try sk.result(a, sk.raw.facts, .{ q.ptr, n32(q.len) }));
+    }
+
+    /// The kernel answers "not found…" when there is no file (or no directory) at a path.
+    fn absent(err: anyerror) bool {
+        return err == error.ImportFailed and std.mem.startsWith(u8, sk.lastError(), "not found");
+    }
+
+    fn read(a: Allocator, path: []const u8) !?[]u8 {
+        return sk.result(a, sk.raw.read, .{ path.ptr, n32(path.len) }) catch |e| if (absent(e)) null else e;
+    }
+
+    fn list(a: Allocator, dir: []const u8) !?[]DirEntry {
+        const bytes = sk.result(a, sk.raw.list, .{ dir.ptr, n32(dir.len) }) catch |e| return if (absent(e)) null else e;
+        return try entriesOf(a, bytes);
+    }
+
+    fn write(path: []const u8, bytes: []const u8) !void {
+        if (sk.raw.write(path.ptr, n32(path.len), bytes.ptr, n32(bytes.len)) < 0) return sk.failed();
+    }
+
+    fn remove(path: []const u8) !void {
+        if (sk.raw.remove(path.ptr, n32(path.len)) < 0) return sk.failed();
+    }
+
+    fn call(a: Allocator, ref: []const u8, name: ?[]const u8, arg: anytype) !Value {
+        const b = try cbor.encode(a, try fields.toValue(a, arg));
+        const out = if (name) |n|
+            try sk.result(a, sk.raw.callAs, .{ ref.ptr, n32(ref.len), n.ptr, n32(n.len), b.ptr, n32(b.len) })
+        else
+            try sk.result(a, sk.raw.call, .{ ref.ptr, n32(ref.len), b.ptr, n32(b.len) });
+        return cbor.decode(a, out) catch sk.report(try std.fmt.allocPrint(a, "call {s}: the answer is not dag-cbor", .{ref}));
+    }
+};
+
+/// A `list` answer, dag-cbor [{name, kind: "file" | "dir", size}], as entries.
+fn entriesOf(a: Allocator, bytes: []const u8) ![]DirEntry {
+    const v = cbor.decode(a, bytes) catch return sk.report("list: the answer is not dag-cbor");
+    if (v != .array) return sk.report("list: the answer is not a list");
+    const out = try a.alloc(DirEntry, v.array.len);
+    for (v.array, out) |e, *o| {
+        const kind = Value.str(e.get("kind")) orelse return sk.report("list: an entry names no kind");
+        o.* = .{
+            .name = Value.str(e.get("name")) orelse return sk.report("list: an entry names no name"),
+            .kind = if (eql(u8, kind, "file")) .file else if (eql(u8, kind, "dir")) .dir else return sk.report("list: an entry is neither file nor dir"),
+            .size = std.math.cast(u64, Value.intOf(e.get("size")) orelse 0) orelse 0,
+        };
+    }
+    return out;
+}
 
 /// A header's value by name, case-insensitive; null when absent.
 pub fn header(hs: []const Header, name: []const u8) ?[]const u8 {
@@ -197,8 +434,11 @@ fn n32(x: usize) u32 {
 // ---------------------------------------------------------------- the dispatch
 
 /// The value a run writes for the input `in`, by `spec` (sk.program's): a step's {fields, next}, a
-/// check's verdict, a read's answer, a call's value.
+/// check's verdict, a read's answer, a called function's value. A call input flagged `check` (or
+/// `read`) naming one of the program's checks (reads) is that check (read); any other call input is
+/// a called function's (one made inside a check or a read keeps that kind's flag).
 pub fn dispatch(comptime spec: anytype, a: Allocator, in: Value) !Value {
+    comptime distinctNames(spec);
     const kind = Value.str(in.get("kind")) orelse return sk.report("the input names no kind");
     const self = try selfOf(a, in);
     if (eql(u8, kind, "step")) {
@@ -215,29 +455,39 @@ pub fn dispatch(comptime spec: anytype, a: Allocator, in: Value) !Value {
     }
     if (!eql(u8, kind, "call")) return sk.report(try std.fmt.allocPrint(a, "no input of kind {s}", .{kind}));
     const func = Value.str(in.get("fn")) orelse return sk.report("the call names no function");
-    if (flag(in, "check")) {
-        const arg = try argOf(a, in);
-        var c: Check = .{ .a = a, .self = self };
-        if (@hasField(@TypeOf(spec), "checks")) {
-            inline for (@typeInfo(@TypeOf(spec.checks)).@"struct".fields) |f| if (eql(u8, f.name, func))
-                return verdictValue(a, try @field(spec.checks, f.name)(&c, try checkInputOf(a, arg)));
-        }
-        return sk.report(try std.fmt.allocPrint(a, "no check {s} in this program", .{func}));
+    if (flag(in, "check") and @hasField(@TypeOf(spec), "checks")) {
+        inline for (@typeInfo(@TypeOf(spec.checks)).@"struct".fields) |f| if (eql(u8, f.name, func)) {
+            var c: Check = .{ .a = a, .self = self };
+            return verdictValue(a, try @field(spec.checks, f.name)(&c, try checkInputOf(a, try argOf(a, in))));
+        };
     }
-    if (flag(in, "read")) {
-        const arg = try argOf(a, in);
-        var r: Read = .{ .a = a, .self = self, .row = arg.get("row") orelse .null };
-        if (@hasField(@TypeOf(spec), "reads")) {
-            inline for (@typeInfo(@TypeOf(spec.reads)).@"struct".fields) |f| if (eql(u8, f.name, func))
-                return @field(spec.reads, f.name)(&r, try requestOf(a, arg));
-        }
-        return sk.report(try std.fmt.allocPrint(a, "no read {s} in this program", .{func}));
+    if (flag(in, "read") and @hasField(@TypeOf(spec), "reads")) {
+        inline for (@typeInfo(@TypeOf(spec.reads)).@"struct".fields) |f| if (eql(u8, f.name, func)) {
+            const arg = try argOf(a, in);
+            var r: Read = .{ .a = a, .self = self, .row = arg.get("row") orelse .null };
+            return @field(spec.reads, f.name)(&r, try requestOf(a, arg));
+        };
     }
     if (@hasField(@TypeOf(spec), "calls")) {
-        inline for (@typeInfo(@TypeOf(spec.calls)).@"struct".fields) |f| if (eql(u8, f.name, func))
-            return @field(spec.calls, f.name)(a, in);
+        inline for (@typeInfo(@TypeOf(spec.calls)).@"struct".fields) |f| if (eql(u8, f.name, func)) {
+            var c: Call = .{ .a = a, .self = self, .as = Value.str(in.get("as")) };
+            return @field(spec.calls, f.name)(&c, try argOf(a, in));
+        };
     }
-    return sk.report(try std.fmt.allocPrint(a, "no function {s} in this program", .{func}));
+    const what = if (flag(in, "check")) "check or function" else if (flag(in, "read")) "read or function" else "function";
+    return sk.report(try std.fmt.allocPrint(a, "no {s} {s} in this program", .{ what, func }));
+}
+
+/// A name is one of the program's checks, reads and called functions, never two.
+fn distinctNames(comptime spec: anytype) void {
+    const tables = .{ "checks", "reads", "calls" };
+    inline for (tables, 0..) |t, i| if (@hasField(@TypeOf(spec), t)) {
+        inline for (@typeInfo(@TypeOf(@field(spec, t))).@"struct".fields) |f| {
+            inline for (tables, 0..) |u, j| if (j > i and @hasField(@TypeOf(spec), u)) {
+                if (@hasField(@TypeOf(@field(spec, u)), f.name)) @compileError("sk.program: " ++ f.name ++ " is in both " ++ t ++ " and " ++ u ++ " (a name is one of a program's checks, reads and calls)");
+            };
+        }
+    };
 }
 
 fn flag(in: Value, key: []const u8) bool {
@@ -441,8 +691,12 @@ fn readIt(r: *Read, q: Request) anyerror!Value {
     return m.value();
 }
 
-fn callIt(_: Allocator, in: Value) anyerror!Value {
-    return in.get("arg") orelse .null;
+fn callIt(c: *Call, arg: Value) anyerror!Value {
+    var m = cbor.MapBuilder.init(c.a);
+    try m.put("arg", arg);
+    if (c.as) |n| try m.put("as", cbor.string(n));
+    try m.put("handle", cbor.string(c.self.handle));
+    return m.value();
 }
 
 const Spec = .{
@@ -650,14 +904,34 @@ test "program: a check's verdict, a read's request, a call's input" {
     const ra = try dispatch(Spec, a, rd.value());
     try testing.expectEqualStrings("/p", ra.get("path").?.string);
     try testing.expectEqual(@as(i128, 2), ra.get("passed").?.int);
-    // A call: the whole input; an unknown function fails.
+    // A called function: its argument decoded, the name it was called under, the instance; an
+    // unknown function fails.
     var cl = cbor.MapBuilder.init(a);
     try cl.put("kind", cbor.string("call"));
     try cl.put("fn", cbor.string("callit"));
-    try cl.put("arg", .{ .bytes = "x" });
-    try testing.expectEqualStrings("x", (try dispatch(Spec, a, cl.value())).bytes);
+    try cl.put("arg", .{ .bytes = try cbor.encode(a, cbor.string("x")) });
+    try cl.put("self", self.value());
+    const got = try dispatch(Spec, a, cl.value());
+    try testing.expectEqualStrings("x", got.get("arg").?.string);
+    try testing.expect(got.get("as") == null);
+    try testing.expectEqualStrings("inst", got.get("handle").?.string);
+    try cl.put("as", cbor.string("2/certificate signature"));
+    try testing.expectEqualStrings("2/certificate signature", (try dispatch(Spec, a, cl.value())).get("as").?.string);
+    try cl.put("arg", .{ .bytes = "\xff" });
+    try testing.expectError(error.Reported, dispatch(Spec, a, cl.value()));
+    try testing.expectEqualStrings("the argument is not dag-cbor", sk.errorText(error.Reported));
+    try cl.put("arg", .{ .bytes = try cbor.encode(a, .null) });
     try cl.put("fn", cbor.string("other"));
     try testing.expectError(error.Reported, dispatch(Spec, a, cl.value()));
+    try testing.expectEqualStrings("no function other in this program", sk.errorText(error.Reported));
+    // A call made inside a check (or a read) keeps that kind's flag: a name that is no check (read)
+    // of this program is a called function's.
+    try cl.put("fn", cbor.string("callit"));
+    try cl.put("check", .{ .bool = true });
+    try testing.expect((try dispatch(Spec, a, cl.value())).get("arg").? == .null);
+    try cl.put("fn", cbor.string("other"));
+    try testing.expectError(error.Reported, dispatch(Spec, a, cl.value()));
+    try testing.expectEqualStrings("no check or function other in this program", sk.errorText(error.Reported));
 }
 
 test "Next and the step output: done, and wait's CIDs and method" {
@@ -679,4 +953,25 @@ test "Next and the step output: done, and wait's CIDs and method" {
     const d = try output(a, "f", try s.done(@as(u8, 4)));
     try testing.expectEqual(@as(i128, 4), d.get("next").?.get("done").?.int);
     try testing.expectEqualStrings("f", d.get("fields").?.bytes);
+}
+
+test "list: the kernel's entries [{name, kind, size}] decode; an entry of another kind fails" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = cbor.MapBuilder.init(a);
+    try f.put("name", cbor.string("index.html"));
+    try f.put("kind", cbor.string("file"));
+    try f.put("size", cbor.int(12));
+    var d = cbor.MapBuilder.init(a);
+    try d.put("name", cbor.string("css"));
+    try d.put("kind", cbor.string("dir"));
+    try d.put("size", cbor.int(0));
+    const es = try entriesOf(a, try cbor.encode(a, .{ .array = try a.dupe(Value, &.{ f.value(), d.value() }) }));
+    try testing.expectEqual(@as(usize, 2), es.len);
+    try testing.expectEqualStrings("index.html", es[0].name);
+    try testing.expect(es[0].kind == .file and es[0].size == 12);
+    try testing.expect(es[1].kind == .dir and eql(u8, es[1].name, "css"));
+    try f.put("kind", cbor.string("link"));
+    try testing.expectError(error.Reported, entriesOf(a, try cbor.encode(a, .{ .array = try a.dupe(Value, &.{f.value()}) })));
 }

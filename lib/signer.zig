@@ -4,7 +4,7 @@
 //! in its continuation, read with `outcome`:
 //!
 //!   fn start(f: *F, arr: sk.Arrival, s: *sk.Step) !sk.Next {
-//!       const t = try signer.launch(s.a, frame);
+//!       const t = try signer.launch(s, frame);
 //!       return s.wait(&.{t}, "signed");
 //!   }
 //!   fn signed(f: *F, arr: sk.Arrival, s: *sk.Step) !sk.Next {
@@ -20,9 +20,9 @@
 //! step's `self.identity`.
 //!
 //! The one signer is the signer app (shruggr/skein-signer, the module the kernel runs, kept outside
-//! genesis): it holds the kernel service `signer` (the `sign` import) and serves every other
-//! program's NAMED in-VM call, the kernel checking the name against the names root approved for
-//! the caller and handing the checked name to the signer app as `as`. A name is the PURPOSE:
+//! genesis): it holds the kernel service `signer` (`sk.Call.sign`) and serves every other program's
+//! NAMED in-VM call of its function `signer.sign` (`REF`), the kernel checking the name against the
+//! names root approved for the caller and handing the checked name to the signer app (`sk.Call.as`). A name is the PURPOSE:
 //!   (no name)          level 0, and the identity key
 //!   1/<protocol>       level 1
 //!   2/<protocol>       level 2, with any other party (the other party is not part of a name)
@@ -84,61 +84,52 @@ pub fn normalName(a: Allocator, name: []const u8) !?[]u8 {
 
 // ---------------------------------------------------------------- the client
 
-/// The signer app's name and its app record's head.
+/// The signer app's name.
 pub const APP = "signer";
-pub const APP_HEAD = APP ++ "/app";
-/// The signer app's one function: `{frame: bytes}` → `{thread: cid}` | `{error: text}`.
+/// The signer app's one function: `{frame: bytes}` → `{thread: <the signing thread>}` | `{error: text}`.
 pub const FN = "sign";
-
-/// The signer app's program (its app record's `programs.signer`).
-pub fn program(a: Allocator) ![]const u8 {
-    const h = (try sk.head(a, APP_HEAD)) orelse return sk.report("signer: no signer app is installed (no head signer/app)");
-    const rec = try sk.get(a, h);
-    const ps: Value = rec.get("programs") orelse .null;
-    return Value.cidOf(ps.get(APP)) orelse sk.report("signer: the signer app's record names no program `signer`");
-}
+/// The function by reference, as a call names it: "signer.sign".
+pub const REF = APP ++ "." ++ FN;
 
 /// The call's argument: `{frame}`.
-pub fn callArg(a: Allocator, frame: []const u8) ![]u8 {
+pub fn callArg(a: Allocator, frame: []const u8) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("frame", .{ .bytes = frame });
-    return cbor.encode(a, m.value());
+    return m.value();
 }
 
-pub const Answer = union(enum) { thread: []const u8, refused: []const u8 };
+pub const Answer = union(enum) { thread: sk.ThreadId, refused: []const u8 };
 
 /// The signer app's answer: the launched thread, or its refusal.
-pub fn answerOf(a: Allocator, out: []const u8) !Answer {
-    const v = cbor.decode(a, out) catch return error.BadAnswer;
-    if (Value.cidOf(v.get("thread"))) |t| return .{ .thread = t };
+pub fn answerOf(v: Value) !Answer {
+    if (Value.cidOf(v.get("thread"))) |t| return .{ .thread = sk.ThreadId.fromCid(t) orelse return error.BadAnswer };
     if (Value.str(v.get("error"))) |e| return .{ .refused = e };
     return error.BadAnswer;
 }
 
 /// Launch the key operation `frame` (a BRC-100 request frame) through the signer app under `name`
-/// (null: an unnamed call, level 0 and the identity key) → the signing thread's identity. The step
-/// goes on; `Step.wait` on the thread to have its outcome. A refusal fails with the signer app's
-/// message.
-pub fn launchAs(a: Allocator, name: ?[]const u8, frame: []const u8) !sk.ThreadId {
-    const prog = try program(a);
-    const arg = try callArg(a, frame);
-    const out = if (name) |n| try sk.callAs(a, prog, FN, n, arg) else try sk.call(a, prog, FN, arg);
-    return switch (try answerOf(a, out)) {
-        .thread => |t| sk.ThreadId.fromCid(t) orelse sk.report("signer: the signer app answered no thread id"),
-        .refused => |e| sk.report(try a.dupe(u8, e)),
+/// (null: an unnamed call, level 0 and the identity key) → the signing thread's identity. `c` the
+/// context the call is made from (a `*sk.Step` or a `*sk.Call`). The step goes on; `Step.wait` on
+/// the thread to have its outcome. A refusal fails with the signer app's message.
+pub fn launchAs(c: anytype, name: ?[]const u8, frame: []const u8) !sk.ThreadId {
+    const arg = try callArg(c.a, frame);
+    const out = if (name) |n| try c.callAs(REF, n, arg) else try c.call(REF, arg);
+    return switch (answerOf(out) catch return sk.report("signer: the signer app answered neither a thread nor an error")) {
+        .thread => |t| t,
+        .refused => |e| sk.report(try c.a.dupe(u8, e)),
     };
 }
 
 /// Launch `frame` under the name its purpose needs (`nameFor`; none for level 0 and the identity
 /// key) → the signing thread.
-pub fn launch(a: Allocator, frame: []const u8) !sk.ThreadId {
+pub fn launch(c: anytype, frame: []const u8) !sk.ThreadId {
     const q = decode(frame) catch return sk.report("signer: the request frame does not decode");
-    return launchAs(a, try nameFor(a, q), frame);
+    return launchAs(c, try nameFor(c.a, q), frame);
 }
 
 /// The same as an admin: called under `*` (the caller is approved for any purpose).
-pub fn launchAny(a: Allocator, frame: []const u8) !sk.ThreadId {
-    return launchAs(a, ANY, frame);
+pub fn launchAny(c: anytype, frame: []const u8) !sk.ThreadId {
+    return launchAs(c, ANY, frame);
 }
 
 // ---------------------------------------------------------------- the result
@@ -209,19 +200,55 @@ test "names: a name is the purpose (level and protocol); the other party is not 
     try testing.expectError(error.InvalidProtocolCharacter, nameFor(a, .{ .op = .encrypt, .level = 2, .protocol = "amm_pool" }));
 }
 
-test "client: the argument and the answers" {
+/// A context whose calls answer as a signer app would, recording what it was asked.
+const Stub = struct {
+    a: Allocator,
+    answer: Value,
+    ref: []const u8 = "",
+    name: ?[]const u8 = null,
+    arg: Value = .null,
+    pub fn call(s: *Stub, ref: []const u8, arg: anytype) !Value {
+        s.ref = ref;
+        s.arg = arg;
+        return s.answer;
+    }
+    pub fn callAs(s: *Stub, ref: []const u8, name: []const u8, arg: anytype) !Value {
+        s.name = name;
+        return s.call(ref, arg);
+    }
+};
+
+test "client: the call by reference signer.sign, under the purpose's name; the argument and the answers" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const arg = try cbor.decode(a, try callArg(a, &.{ 1, 2 }));
+    try testing.expectEqualStrings("signer.sign", REF);
+    const arg = try callArg(a, &.{ 1, 2 });
     try testing.expectEqualSlices(u8, &.{ 1, 2 }, Value.bytesOf(arg.get("frame")).?);
     var m = cbor.MapBuilder.init(a);
     try m.put("error", cbor.string("no"));
-    try testing.expectEqualStrings("no", (try answerOf(a, try cbor.encode(a, m.value()))).refused);
+    try testing.expectEqualStrings("no", (try answerOf(m.value())).refused);
     const t = try cbor.cidOfValue(a, cbor.string("a thread"));
     var n = cbor.MapBuilder.init(a);
     try n.put("thread", cbor.cidv(t));
-    try testing.expectEqualSlices(u8, t, (try answerOf(a, try cbor.encode(a, n.value()))).thread);
+    try testing.expectEqualSlices(u8, t, (try answerOf(n.value())).thread.cid());
+    try testing.expectError(error.BadAnswer, answerOf(.null));
+
+    // An unnamed call (level 0), a named one (the purpose), the admin's (`*`); a refusal is the error.
+    var s = Stub{ .a = a, .answer = n.value() };
+    const frame0 = try encode(a, .{ .op = .create_signature, .level = 0, .protocol = "zzzzz", .data = "d" });
+    try testing.expectEqualSlices(u8, t, (try launch(&s, frame0)).cid());
+    try testing.expectEqualStrings("signer.sign", s.ref);
+    try testing.expect(s.name == null);
+    try testing.expectEqualSlices(u8, frame0, Value.bytesOf(s.arg.get("frame")).?);
+    const frame2 = try encode(a, .{ .op = .create_signature, .level = 2, .protocol = "certificate signature", .counterparty = .anyone, .data = "d" });
+    _ = try launch(&s, frame2);
+    try testing.expectEqualStrings("2/certificate signature", s.name.?);
+    _ = try launchAny(&s, frame0);
+    try testing.expectEqualStrings("*", s.name.?);
+    s.answer = m.value();
+    try testing.expectError(error.Reported, launch(&s, frame0));
+    try testing.expectEqualStrings("no", sk.errorText(error.Reported));
 }
 
 test "outcome: a signing thread's ok frame and check; its error frame; a failed thread's message" {

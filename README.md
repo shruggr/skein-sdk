@@ -10,12 +10,12 @@ programs build against it too, so each file has one copy, here. Version
 
 | module | file | what |
 |---|---|---|
-| `sk` | `lib/sk.zig`, `lib/thread.zig`, `lib/fields.zig` | the preview1 `skein` imports (`input`, `get`, `put`, `putblock`, `head`, `advance`, `launch`, `sign`, `emit`, `call`, `events`, `on`, `off`, `srv`) and helpers over them; the program of the step model: `sk.program(.{.classes, .checks, .reads, .calls})` reads the input and runs a class's method (`sk.Class(Fields, .{.start = …, …})`, one method over ONE arrival — `request`, `firing`, `launched` or `continuation` — ending `s.done(value)` or `s.wait(threads, method)`; `s.launch(class, value)`), a check (`CheckInput` → `Verdict`: `.pass` or `.refuse`) or a read (`Request` → its answer); a request's `body` is bytes (absent or null: empty; anything else fails the run); `fields` encodes a class's fields |
-| `app` | `lib/app.zig` | an app's own record: its root head `<app>/app` (`headOf`) and the installed manifest there (`manifestOf`) |
+| `sk` | `lib/sk.zig`, `lib/thread.zig`, `lib/fields.zig` | the preview1 `skein` imports (`input`, `launch`, `sign`, `state`, `facts`, `read`, `list`, `write`, `remove`, `call`, `callAs`, `on`, `off`, `srv`; no import opens a block by its hash) and the program of the step model: `sk.program(.{.classes, .checks, .reads, .calls})` reads the input and runs a class's method (`sk.Class(Fields, .{.start = …, …})`, one method over ONE arrival — `request`, `firing`, `launched` or `continuation` — ending `s.done(value)` or `s.wait(threads, method)`), a check (`CheckInput` → `Verdict`: `.pass` or `.refuse`), a read (`Request` → its answer) or a called function (`fn (c: *sk.Call, arg: sk.Value)` → its value; `c.as` the name it was called under). Every kernel call is a method of the context a function is handed: `sk.Step` — `launch`, `state(fact)`, `facts(query)`, `read(path)`, `list(dir)`, `write(path, bytes)`, `remove(path)`, `call("<app>.<fn>", arg)`, `callAs(ref, name, arg)`, `random`; `sk.Call` — the same but `wait`/`done`, plus `sign(frame)`; `sk.Check` and `sk.Read` — `facts`, `read`, `list`, `call` (they write nothing). A file's path starts with a head's name (`accounts/app/www/index.html`); an app writes under `<app>/<head>/…`. Fact rows are `{name, place, record}`. A request's `body` is bytes (absent or null: empty; anything else fails the run); `fields` encodes a class's fields |
+| `app` | `lib/app.zig` | an app's installed manifest, read by path: `manifestOf(c, app)` reads `<app>/app/etc/app.json` through the context `c` |
 | `filter` | `lib/filter.zig` | answering as a filter (skein `docs/APPS.md` §2, shruggr/skein#143): `reject`, `answer`, `pass` (a principal, a rewritten request, blocks), `answerOf` (a route handler's http answer as a filter's), `isFilter`, `write` |
-| `files` | `lib/files.zig` | files from a git tree for an http handler (shruggr/skein#125, moved out of skein-static): `serve(r.a, r.row, req, tree, rowOptions(r.row))` (a read's `r: *sk.Read`, `req: sk.Request`) answers the request from the tree under the row's `root`, with its `index` for a directory, a 301 for a directory named without its `/`, the blob's CID as the ETag (304 on `If-None-Match`), the content type by extension, 404 (missing, `..`, NUL, a bad escape) and 405 (`Allow: GET, HEAD`) |
+| `files` | `lib/files.zig` | files by path for an http handler (shruggr/skein#125, moved out of skein-static): `serve(r, r.row, req, "<app>/app", rowOptions(r.row))` (a read's `r: *sk.Read`, `req: sk.Request`) answers the request from the directory at that path under the row's `root`, read through `r.read`/`r.list`, with its `index` for a directory, a 301 for a directory named without its `/`, the SHA-256 of the bytes as the ETag (304 on `If-None-Match`), the content type by extension, 404 (missing, `..`, NUL, a bad escape) and 405 (`Allow: GET, HEAD`) |
 | `brc100` | `lib/brc100.zig` | the BRC-100 wire frames of the ProtoWallet's key operations (8, 11-16) and their result frames, and the frame of each key operation bsvz's `ProtoWalletWith` asks of its key operations, the answers read into bsvz's types: the one builder and decoder the kernel (its signing check, its own asks), the signer client and the signer app use |
-| `signer` | `lib/signer.zig` | key work as a signing thread (skein next): `launch`, `launchAs` (under a purpose: `1/<protocol>`, `2/<protocol>`, `*`; a protocol BRC-43 refuses is no name) and `launchAny` launch one through the signer app and answer its `sk.ThreadId`; the step waits on it, and its continuation reads the thread's `sk.Outcome` with `outcome` (the BRC-100 result frame, or the failure's message) |
+| `signer` | `lib/signer.zig` | key work as a signing thread (skein next): `launch(s, frame)`, `launchAs` (under a purpose: `1/<protocol>`, `2/<protocol>`, `*`; a protocol BRC-43 refuses is no name) and `launchAny` call the signer app's `signer.sign` (`REF`) from the context `s` and answer its `sk.ThreadId`; the step waits on it, and its continuation reads the thread's `sk.Outcome` with `outcome` (the BRC-100 result frame, or the failure's message) |
 | `cbor` | `src/cbor.zig` | dag-cbor values, canonical encode/decode, the CID of a value |
 | `cid` | `src/cid.zig` | CIDs: parse, format; the codecs skein uses (raw, dag-cbor, git-raw, bitcoin-block, bitcoin-tx) |
 | `mst` | `src/mst.zig` | Merkle search trees over dag-cbor blocks: the kernel's index maps and every app's maps; `range`, `prefixed`, `floor` (the greatest key at or below one), `rangeBack` (a window greatest first, stopped at a limit) |
@@ -107,12 +107,12 @@ fn by(a: std.mem.Allocator, body: []const u8) ?i128 {
     return Value.intOf(b.get("by"));
 }
 
-/// The count: the latest fact `counter/count`, or 0.
-fn current(a: std.mem.Allocator) !i128 {
-    var q = cbor.MapBuilder.init(a);
+/// The count: the latest fact `counter/count`, or 0 (`c` a step's or a read's context).
+fn current(c: anytype) !i128 {
+    var q = cbor.MapBuilder.init(c.a);
     try q.put("name", cbor.string("counter/count"));
     try q.put("latest", .{ .bool = true });
-    const rows = try sk.events(a, q.value());
+    const rows = try c.facts(q.value());
     if (rows != .array or rows.array.len == 0) return 0;
     return Value.intOf(rows.array[0].get("record").?.get("n")) orelse 0;
 }
@@ -136,17 +136,17 @@ fn positive(c: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {
 
 /// The class `add`, its one method `start` on the request: states the new count, done with it.
 fn add(_: *None, arr: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
-    const n = try current(s.a) + by(s.a, arr.kind.request.body).?; // the check passed it
+    const n = try current(s) + by(s.a, arr.kind.request.body).?; // the check passed it
     var f = cbor.MapBuilder.init(s.a);
     try f.put("event", cbor.string("counter/count"));
     try f.put("n", cbor.int(n));
-    _ = try sk.emitEvent(s.a, f.value());
+    try s.state(f.value());
     return s.done(try answer(s.a, n));
 }
 
 /// The read row: the count, over the facts (nothing written).
 fn count(r: *sk.Read, _: sk.Request) anyerror!Value {
-    return answer(r.a, try current(r.a));
+    return answer(r.a, try current(r));
 }
 ```
 
@@ -172,7 +172,7 @@ answer. A method that must wait for other work ends with `s.wait(threads, "next"
 launched with `s.launch(class, value)`, or a signing thread from `signer.launch`): the method `next`
 runs once every one is at rest, on `{continuation: {outcomes}}` in the wait's order, with the fields
 the step left. A request is held open only by such a wait on a thread answered from outside (a
-signing thread). A step's facts, launches and head moves land only if it ends without error.
+signing thread). A step's facts, launches and file writes land only if it ends without error.
 
 ### bsvz
 
