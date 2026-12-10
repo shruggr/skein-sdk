@@ -70,7 +70,7 @@ pub fn build(b: *std.Build) void {
     const inscription = b.addModule("inscription", .{ .root_source_file = b.path("lib/inscription.zig"), .target = target, .optimize = optimize });
     const files = b.addModule("files", .{ .root_source_file = b.path("lib/files.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk } } });
     const brc100 = b.addModule("brc100", .{ .root_source_file = b.path("lib/brc100.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "bsvz", .module = bsvz }} });
-    const signer = b.addModule("signer", .{ .root_source_file = b.path("lib/signer.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "cid", .module = c.cid }, .{ .name = "sk", .module = sk }, .{ .name = "bsvz", .module = bsvz }, .{ .name = "brc100", .module = brc100 } } });
+    const signer = b.addModule("signer", .{ .root_source_file = b.path("lib/signer.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "brc100", .module = brc100 } } });
     const app = b.addModule("app", .{ .root_source_file = b.path("lib/app.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "dagjson", .module = dagjson } } });
 
     // The component glue: no wasi-libc (wit/README.md says why).

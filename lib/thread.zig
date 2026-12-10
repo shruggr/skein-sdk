@@ -319,6 +319,17 @@ fn senderOf(v: ?Value) !?Sender {
     return .{ .key = k[0..33].*, .scheme = Value.str(x.get("scheme")) orelse return bad("sender") };
 }
 
+/// A request's body (D16, strict): absent or null is empty, bytes are bytes; anything else fails
+/// the run, naming it (never a silent "").
+fn bodyOf(v: ?Value) error{Reported}![]const u8 {
+    const x = v orelse return "";
+    return switch (x) {
+        .null => "",
+        .bytes => |b| b,
+        inline else => |_, tag| sk.report("the input's request body is " ++ @tagName(tag) ++ ", not bytes (the SDK takes a request's body as bytes only)"),
+    };
+}
+
 fn passedOf(a: Allocator, v: ?Value) ![]const ?Value {
     const x = v orelse return &.{};
     if (x == .null) return &.{};
@@ -337,7 +348,7 @@ fn requestOf(a: Allocator, v: Value) !Request {
         .path = try text(v, "path"),
         .query = try text(v, "query"),
         .headers = try headersOf(a, v.get("headers")),
-        .body = Value.bytesOf(v.get("body")) orelse "",
+        .body = try bodyOf(v.get("body")),
         .sender = try senderOf(v.get("sender")),
         .passed = try passedOf(a, v.get("passed")),
     };
@@ -380,7 +391,7 @@ fn checkInputOf(a: Allocator, v: Value) !CheckInput {
         .path = try text(v, "path"),
         .query = try text(v, "query"),
         .headers = try headersOf(a, v.get("headers")),
-        .body = Value.bytesOf(v.get("body")) orelse "",
+        .body = try bodyOf(v.get("body")),
         .sender = try senderOf(v.get("sender")),
         .row = row,
     };
@@ -525,6 +536,37 @@ test "the arrival: the four kinds decode" {
     try testing.expectEqualStrings("exit 1", co[1].failed.message);
 
     try testing.expectError(error.Reported, arrivalOf(a, .{ .map = &.{} }));
+}
+
+/// The request arrival with its `body` set to `body` (null: none).
+fn withBody(a: Allocator, body: ?Value) !Value {
+    const arr = try requestArrival(a, "", null);
+    var q = cbor.MapBuilder.init(a);
+    for (arr.get("request").?.map) |e| if (!eql(u8, e.key, "body")) try q.put(e.key, e.value);
+    if (body) |b| try q.put("body", b);
+    var m = cbor.MapBuilder.init(a);
+    try m.put("at", cbor.int(5));
+    try m.put("request", q.value());
+    return m.value();
+}
+
+test "D16: a request's body decodes strictly — absent or null is empty, bytes are bytes, anything else fails the run naming it; a check's and a read's request the same" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("", (try arrivalOf(a, try withBody(a, null))).kind.request.body);
+    try testing.expectEqualStrings("", (try arrivalOf(a, try withBody(a, .null))).kind.request.body);
+    try testing.expectEqualStrings("b", (try arrivalOf(a, try withBody(a, .{ .bytes = "b" }))).kind.request.body);
+    var env = cbor.MapBuilder.init(a);
+    try env.put("form", cbor.string("beef"));
+    try testing.expectError(error.Reported, arrivalOf(a, try withBody(a, env.value())));
+    try testing.expectEqualStrings("the input's request body is map, not bytes (the SDK takes a request's body as bytes only)", sk.errorText(error.Reported));
+    try testing.expectError(error.Reported, arrivalOf(a, try withBody(a, cbor.string("text"))));
+    try testing.expectEqualStrings("the input's request body is string, not bytes (the SDK takes a request's body as bytes only)", sk.errorText(error.Reported));
+    // A check's argument and a read's request.
+    const req = (try withBody(a, env.value())).get("request").?;
+    try testing.expectError(error.Reported, checkInputOf(a, req));
+    try testing.expectError(error.Reported, requestOf(a, req));
 }
 
 test "program: a class's methods run over its fields; a wait names the method; done ends it" {
