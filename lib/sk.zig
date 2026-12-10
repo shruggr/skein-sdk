@@ -1,20 +1,42 @@
-//! The `skein` import namespace for the Zig programs (every app's handlers, checks and reads):
+//! The `skein` import namespace for the Zig programs (every app's classes, checks, reads and calls):
 //! preview1 imports with f(…, out, cap) → n and `take` for a result that did not fit
 //! (kernel-zig/src/program.zig), wrapped so a program says `sk.get(a, cid)` and gets the bytes or an
-//! error whose message `lastError()` holds. Below the imports, what a handler builds on them: its
-//! thread's kept records, events (`emitEvent`), the later work (`launch`, `awaitThread`,
-//! `awaitName`, `on`), trees. (plan-facts-index step 4: no `chain` import, no `chainRoot` — the
-//! chain state is the chain app's facts, read with `events`.)
+//! error whose message `lastError()` holds. Below the imports, what a program builds on them: events
+//! (`emitEvent`), subscriptions (`on`), trees, the record readers.
 //!
-//! skein next (SPEC.md section 5): later work is exactly `launch` (the launcher does not wait),
-//! `await(x)` (x a fact's name or a thread's identity: THIS thread resumes, once) and `on(name, fn)`
-//! (always a function). Gone: the `deadline` and `authfetch` imports, awaiting a message's reply,
-//! messages to a key (`emit`/`send`), the address book (`peers`…), `launchResolve`, `fetch`.
+//! skein next, the step model (thread.zig, re-exported here): a program's entry is `sk.program`. A
+//! thread is fields plus methods, a class (`sk.Class`); a step is one method run over the fields and
+//! ONE arrival, ending done with a value or waiting on threads (`Step.wait`), the method named there
+//! running once all of them are at rest. Later work is `Step.launch` (a thread of a class of the
+//! app), a wait, and `on(name, class)`. A thread's fields are the kernel's to hold (`fields`): there
+//! are no kept records and no `await`.
 const std = @import("std");
 const cbor = @import("cbor");
 
 pub const Value = cbor.Value;
 pub const Allocator = std.mem.Allocator;
+
+// The step model (thread.zig) and a thread's fields (fields.zig).
+const thread = @import("thread.zig");
+pub const fields = @import("fields.zig");
+pub const ThreadId = thread.ThreadId;
+pub const Self = thread.Self;
+pub const Header = thread.Header;
+pub const Sender = thread.Sender;
+pub const Failure = thread.Failure;
+pub const Outcome = thread.Outcome;
+pub const Request = thread.Request;
+pub const Firing = thread.Firing;
+pub const Arrival = thread.Arrival;
+pub const Next = thread.Next;
+pub const Step = thread.Step;
+pub const Class = thread.Class;
+pub const Check = thread.Check;
+pub const CheckInput = thread.CheckInput;
+pub const Refuse = thread.Refuse;
+pub const Verdict = thread.Verdict;
+pub const Read = thread.Read;
+pub const header = thread.header;
 
 /// The program's Io: one single-threaded WASI process, no concurrency.
 pub fn io() std.Io {
@@ -26,10 +48,9 @@ pub const raw = struct {
     pub extern "skein" fn get(cid: [*]const u8, cid_len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn put(data: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn putblock(cid: [*]const u8, cid_len: u32, data: [*]const u8, len: u32) i32;
-    pub extern "skein" fn keep(cid: [*]const u8, cid_len: u32) i32;
-    pub extern "skein" fn launch(prog: [*]const u8, prog_len: u32, args: [*]const u8, args_len: u32, out: [*]u8, cap: u32) i32;
-    /// skein next: x a thread's identity (a binary CID) or a fact's name (text).
-    pub extern "skein" fn @"await"(x: [*]const u8, x_len: u32) i32;
+    /// skein next: a thread of `class` (a class of the launching program's app) on `value`
+    /// (dag-cbor) → its identity (a binary CID).
+    pub extern "skein" fn launch(class: [*]const u8, class_len: u32, value: [*]const u8, value_len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn head(name: [*]const u8, name_len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn advance(name: [*]const u8, name_len: u32, tree: [*]const u8, tree_len: u32) i32;
     /// skein next: key work is a launched thread — a BRC-100 request frame → the signing thread's
@@ -113,10 +134,10 @@ pub fn unsubscribe(a: Allocator, source: []const u8, fact: []const u8, route: []
     return srv(a, SUB_SERVICE, try subscriptionPath(a, source, fact), try subscriptionRecord(a, route, true));
 }
 
-/// `on(name, fn)` (shruggr/skein 0.5.2; skein next: always a function): `func` — "<role>.<fn>", or
-/// "<fn>" for an app with one program — of the calling app is stepped on each fact named `name`
-/// exactly that lands after this step (input `args` {event, box: <the name>, fn, place}). Kept when
-/// the step ends without error; refused in a kernel call. To resume THIS thread on a fact, `awaitName`.
+/// `on(name, fn)` (shruggr/skein 0.5.2; skein next: always a class): `func` names a class of the
+/// calling app — "<role>.<class>", or "<class>" for an app with one program — whose `start` runs on
+/// each fact named `name` exactly that lands after this step, with `{firing: {name, record}}`. Kept
+/// when the step ends without error; refused in a kernel call.
 pub fn on(name: []const u8, func: []const u8) !void {
     if (raw.on(name.ptr, n32(name.len), func.ptr, n32(func.len)) < 0) return failed();
 }
@@ -158,7 +179,7 @@ pub fn result(a: Allocator, f: anytype, args: anytype) ![]u8 {
     return buf;
 }
 
-pub fn input(a: Allocator) !Value {
+fn input(a: Allocator) !Value {
     return cbor.decode(a, try result(a, raw.input, .{}));
 }
 
@@ -188,25 +209,6 @@ pub fn putBlock(c: []const u8, bytes: []const u8) !void {
     if (raw.putblock(c.ptr, n32(c.len), bytes.ptr, n32(bytes.len)) < 0) return failed();
 }
 
-/// Keep a stored record in the thread's state: it is listed in this step's
-/// update, so later steps find it with `kept` from the step's tip.
-pub fn keep(c: []const u8) !void {
-    if (raw.keep(c.ptr, n32(c.len)) < 0) return failed();
-}
-
-/// `await(<thread>)` (skein next): THIS thread resumes, once, when the thread `origin` (one this step
-/// launched, or any other) comes to rest for good — input `resolved` [{thread, state, result, error}].
-/// The step ends waiting. A thread already at rest resumes this one at once, in a fresh step.
-pub fn awaitThread(origin: []const u8) !void {
-    if (raw.@"await"(origin.ptr, n32(origin.len)) < 0) return failed();
-}
-
-/// `await(<name>)` (skein next): THIS thread resumes, once, when a fact named `name` lands — input
-/// `event` {event, box: <the name>, place}. The step ends waiting.
-pub fn awaitName(name: []const u8) !void {
-    if (raw.@"await"(name.ptr, n32(name.len)) < 0) return failed();
-}
-
 /// The CID a head names, or null.
 pub fn head(a: Allocator, name: []const u8) !?[]u8 {
     const r = try result(a, raw.head, .{ name.ptr, n32(name.len) });
@@ -217,13 +219,6 @@ pub fn advance(name: []const u8, c: []const u8) !void {
     if (raw.advance(name.ptr, n32(name.len), c.ptr, n32(c.len)) < 0) return failed();
 }
 
-/// Launch a thread running `prog` (a program record) with the record `args` as its arguments; its
-/// origin CID. The thread starts when this step ends. The launcher does NOT wait (skein next): to
-/// have the result, `awaitThread` the CID in the same step.
-pub fn launch(a: Allocator, prog: []const u8, args: []const u8) ![]u8 {
-    return result(a, raw.launch, .{ prog.ptr, n32(prog.len), args.ptr, n32(args.len) });
-}
-
 // There is no `subscribe` import (skein-sdk 0.3.0, shruggr/skein#77): the route table is the
 // kernel's, changed by root's requests at a `kernel.route` row, never by a program import. (The
 // chain slice's `subscribe` above is the service request `sub` through `srv`, not a route.)
@@ -232,7 +227,7 @@ pub fn launch(a: Allocator, prog: []const u8, args: []const u8) ![]u8 {
 /// identity of the signing thread the kernel launched for it. The thread starts when this step
 /// ends; the host answers it, the kernel checks the answer where it can and ends the thread with
 /// it. Only the holder of the kernel service `signer` (the signer app) may call it; every other
-/// program asks the signer app (lib/signer.zig) and awaits the thread.
+/// program asks the signer app (lib/signer.zig) and waits on the thread (`Step.wait`).
 pub fn sign(a: Allocator, frame: []const u8) ![]u8 {
     return result(a, raw.sign, .{ frame.ptr, n32(frame.len) });
 }
@@ -275,8 +270,8 @@ pub fn asName(in: Value) ?[]const u8 {
     return Value.str(in.get("as"));
 }
 
-/// Write the answer of a call (stdout) as dag-cbor.
-pub fn answer(a: Allocator, v: Value) !void {
+/// Write the run's answer (stdout) as dag-cbor.
+fn answer(a: Allocator, v: Value) !void {
     try std.Io.File.stdout().writeStreamingAll(io(), try cbor.encode(a, v));
 }
 
@@ -292,18 +287,24 @@ pub fn unhex(a: Allocator, s: []const u8) ?[]u8 {
     return out;
 }
 
-/// A program's main: run `f`, report an error on stderr (its last line is the call's error) and exit 1.
-pub fn main(comptime name: []const u8, f: fn (Allocator) anyerror!void) u8 {
+/// The program's entry (thread.zig): `pub fn main() u8 { return sk.program(.{ .classes = .{…},
+/// .checks = .{…}, .reads = .{…}, .calls = .{…} }); }`. It reads the input, runs what it names and
+/// writes the answer; an error writes its message (`errorText`) on stderr and exits 1.
+pub fn program(comptime spec: anytype) u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.wasm_allocator);
     defer arena.deinit();
-    f(arena.allocator()) catch |e| {
-        var buf: [2400]u8 = undefined;
-        const le = lastError();
-        const msg = std.fmt.bufPrint(&buf, name ++ ": {s}{s}{s}\n", .{ if (e == error.Reported) "" else @errorName(e), if (le.len > 0 and e != error.Reported) ": " else "", if (e == error.Reported) reported else le }) catch name ++ ": error\n";
-        std.Io.File.stderr().writeStreamingAll(io(), msg) catch {};
+    const a = arena.allocator();
+    runProgram(spec, a) catch |e| {
+        const err = std.Io.File.stderr();
+        err.writeStreamingAll(io(), errorText(e)) catch {};
+        err.writeStreamingAll(io(), "\n") catch {};
         return 1;
     };
     return 0;
+}
+
+fn runProgram(comptime spec: anytype, a: Allocator) !void {
+    return answer(a, try thread.dispatch(spec, a, try input(a)));
 }
 
 var reported: []const u8 = "";
@@ -333,29 +334,6 @@ pub fn wrap(a: Allocator, prefix: []const u8, err: anyerror) anyerror {
 /// An import's failure as the program's error: its message alone.
 pub fn plain(err: anyerror) anyerror {
     return if (err == error.ImportFailed) report(lastError()) else err;
-}
-
-// ---------------------------------------------------------------- a thread's own records
-
-/// Every record the thread's steps kept, walking its chain from `tip` (the
-/// input's `tip`) back to its origin, oldest first.
-pub fn kept(a: Allocator, tip: []const u8) ![]const []const u8 {
-    var chain = std.array_list.Managed([]const Value).init(a);
-    var c: []const u8 = tip;
-    while (c.len > 0) {
-        const u = try get(a, c);
-        const seq = Value.intOf(u.get("seq")) orelse 0;
-        if (seq < 1) break; // the origin
-        try chain.append(if (u.get("kept")) |k| (if (k == .array) k.array else &.{}) else &.{});
-        c = Value.cidOf(u.get("prev")) orelse "";
-    }
-    var out = std.array_list.Managed([]const u8).init(a);
-    var i = chain.items.len;
-    while (i > 0) {
-        i -= 1;
-        for (chain.items[i]) |k| if (Value.cidOf(k)) |x| try out.append(x);
-    }
-    return out.items;
 }
 
 // ---------------------------------------------------------------- keys
@@ -526,4 +504,9 @@ test "the chain slice: sourceQuery sets `source` on the events query; a subscrip
     try std.testing.expectEqual(@as(usize, 2), e.map.len);
     try std.testing.expectEqualStrings("x/heard", e.get("route").?.string);
     try std.testing.expect(e.get("end").?.bool);
+}
+
+test {
+    _ = thread;
+    _ = fields;
 }

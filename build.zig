@@ -8,7 +8,9 @@
 //   mst        Merkle search trees over dag-cbor blocks (imports cbor, cid)    src/mst.zig
 //   bsvz       the BSV library (opldotdev/bsvz, build.zig.zon): keys, signatures,
 //              the BRC-100 ProtoWallet, hashes, transactions
-//   sk         the preview1 `skein` imports and the helpers over them          lib/sk.zig
+//   sk         the preview1 `skein` imports and the helpers over them; the     lib/sk.zig
+//              step model (sk.program, sk.Class, the arrival, the verdict:     lib/thread.zig
+//              thread.zig) and a thread's fields codec (fields.zig)            lib/fields.zig
 //   dagjson    dag-json (imports cbor)                                         lib/dagjson.zig
 //   message    the mail record: its shape; a claim's or a provider's signature lib/message.zig
 //              (imports cbor, bsvz)
@@ -17,17 +19,14 @@
 //   files      files from a git tree for a read row's handler: paths, index, lib/files.zig
 //              301, ETag/304, content types, 404/405 (imports cbor, sk;
 //              shruggr/skein#125, moved out of skein-static)
-//   check      answering as a check (skein next: a row's checks and recheck): lib/check.zig
-//              {reject} | {pass} (imports cbor, sk)
 //   signer     key work through the signer app (shruggr/skein-signer): the     lib/signer.zig
-//              names a request is called under (level + protocol), bsvz's
-//              ProtoWallet over signing threads (imports cbor, cid, sk, bsvz,
+//              names a request is called under (level + protocol), launching
+//              a signing thread, its outcome (imports cbor, cid, sk, bsvz,
 //              brc100)
 //   brc100     the BRC-100 wire: request and result frames, the frame of each lib/brc100.zig
 //              key operation bsvz's ProtoWallet asks for (imports bsvz)
-//   app        calling an app (skein docs/APPS.md §4): {fn, args} dispatch     lib/app.zig
-//              by the manifest's `provides`, args checked, `writes` enforced,
-//              the answer message; the `/call` route (imports cbor, sk, dagjson)
+//   app        an app's root head `<app>/app` and its installed manifest       lib/app.zig
+//              (imports cbor, sk, dagjson)
 //   cabi       malloc/realloc/free/abort/strlen for wit-bindgen's C bindings   wit/zig/cabi.zig
 //   skein_wit  the `skein` calls over the WIT interface, for a component       wit/zig/skein_wit.zig
 //              build (the C bindings compiled in: wit/bindings/c)
@@ -70,7 +69,6 @@ pub fn build(b: *std.Build) void {
     const message = b.addModule("message", .{ .root_source_file = b.path("lib/message.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "bsvz", .module = bsvz } } });
     const inscription = b.addModule("inscription", .{ .root_source_file = b.path("lib/inscription.zig"), .target = target, .optimize = optimize });
     const files = b.addModule("files", .{ .root_source_file = b.path("lib/files.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk } } });
-    const check = b.addModule("check", .{ .root_source_file = b.path("lib/check.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk } } });
     const brc100 = b.addModule("brc100", .{ .root_source_file = b.path("lib/brc100.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "bsvz", .module = bsvz }} });
     const signer = b.addModule("signer", .{ .root_source_file = b.path("lib/signer.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "cid", .module = c.cid }, .{ .name = "sk", .module = sk }, .{ .name = "bsvz", .module = bsvz }, .{ .name = "brc100", .module = brc100 } } });
     const app = b.addModule("app", .{ .root_source_file = b.path("lib/app.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "dagjson", .module = dagjson } } });
@@ -84,7 +82,7 @@ pub fn build(b: *std.Build) void {
     wit.addObjectFile(b.path("wit/bindings/c/program_component_type.o"));
 
     const test_step = b.step("test", "every module's tests and the wallet's vector corpus, natively");
-    for ([_]*std.Build.Module{ c.cid, c.cbor, c.mst, dagjson, message, inscription, files, check, app, brc100, signer }) |m| {
+    for ([_]*std.Build.Module{ c.cid, c.cbor, c.mst, sk, dagjson, message, inscription, files, app, brc100, signer }) |m| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
 
