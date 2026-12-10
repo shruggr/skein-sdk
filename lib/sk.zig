@@ -1,7 +1,7 @@
 //! The `skein` import namespace for the Zig programs (every app's classes, checks, reads and calls):
 //! preview1 imports with f(…, out, cap) → n and `take` for a result that did not fit
 //! (kernel-zig/src/program.zig). A program reaches them through the context it is handed (runtime
-//! stage B, E10; thread.zig): `s.state(fact)`, `s.facts(query)`, `s.read(path)`, `s.list(dir)`,
+//! stage B, E10; thread.zig): `s.state(fact)` (→ its `sk.Id`), `s.stateId(name, id)`, `s.facts(query)`, `s.read(path)`, `s.list(dir)`,
 //! `s.write(path, bytes)`, `s.remove(path)`, `s.call("<app>.<fn>", arg)`, `c.sign(frame)` — an error
 //! whose message `lastError()` holds. Nothing here opens a block by its hash. Below the imports: the
 //! service requests (`srv`, `subscribe`), subscriptions (`on`), the record readers.
@@ -22,6 +22,7 @@ pub const Allocator = std.mem.Allocator;
 const thread = @import("thread.zig");
 pub const fields = @import("fields.zig");
 pub const ThreadId = thread.ThreadId;
+pub const Id = thread.Id;
 pub const Self = thread.Self;
 pub const Header = thread.Header;
 pub const Sender = thread.Sender;
@@ -55,8 +56,10 @@ pub const raw = struct {
     /// skein next: key work is a launched thread — a BRC-100 request frame → the signing thread's
     /// identity (the signer app's import: the kernel service `signer`).
     pub extern "skein" fn sign(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
-    /// A fact {event: "<app>/…", …} → 0, or -1 (nothing comes back).
-    pub extern "skein" fn state(rec: [*]const u8, len: u32) i32;
+    /// A fact {event: "<app>/…", …} → the ID (CID) of its content (the map without `event`).
+    pub extern "skein" fn state(rec: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    /// An ID handed into this step (see thread.zig `Step.stateId`) listed under a name → 0, or -1.
+    pub extern "skein" fn stateId(name: [*]const u8, name_len: u32, id: [*]const u8, id_len: u32) i32;
     /// A function of an installed app by `ref` ("<app>.<fn>" or "<app>.<role>.<fn>").
     pub extern "skein" fn call(ref: [*]const u8, ref_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     /// The same, a named call (call permissions): the kernel checks the name.

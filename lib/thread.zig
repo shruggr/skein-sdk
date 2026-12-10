@@ -63,6 +63,33 @@ pub const ThreadId = struct {
     }
 };
 
+/// The ID of something the kernel handed (runtime stage B, objects): a request's package, a fact's
+/// content — its CID (dag-cbor CIDv1, sha2-256; 36 bytes), opaque. `state` answers one; `stateId`
+/// lists one under a name with nothing stored, when the kernel handed it into the step (the step's
+/// request or firing `id`, a `facts` row's `id`, what the step stated, the thread's opening arrival).
+pub const Id = struct {
+    bytes: [36]u8,
+
+    /// The id a CID names, or null when it is not a dag-cbor CIDv1 sha2-256 one.
+    pub fn fromCid(c: []const u8) ?Id {
+        if (c.len != 36 or !std.mem.eql(u8, c[0..4], &.{ 0x01, 0x71, 0x12, 0x20 })) return null;
+        var t: Id = undefined;
+        @memcpy(&t.bytes, c);
+        return t;
+    }
+
+    /// The id a decoded link names (a `facts` row's `id`, a request's or a firing's): null when `v`
+    /// is absent or no such CID (a source row has none).
+    pub fn fromValue(v: ?Value) ?Id {
+        return fromCid(Value.cidOf(v) orelse return null);
+    }
+
+    /// The CID's bytes.
+    pub fn cid(t: *const Id) []const u8 {
+        return &t.bytes;
+    }
+};
+
 /// The instance a program runs in: its handle and its identity key.
 pub const Self = struct { handle: []const u8, identity: ?[33]u8 };
 pub const Header = struct { name: []const u8, value: []const u8 };
@@ -73,8 +100,8 @@ pub const Failure = struct { kind: []const u8, message: []const u8 };
 pub const Outcome = union(enum) { value: Value, failed: Failure };
 
 /// A request: the payload's fields (the path is the route), its proven sender (absent for an
-/// unsigned request), and what each of the row's checks passed on, in row order (a kernel check's
-/// is null).
+/// unsigned request), what each of the row's checks passed on, in row order (a kernel check's
+/// is null), and its ID (the request package's; set on a step's arrival, null in a read).
 pub const Request = struct {
     method: []const u8,
     path: []const u8,
@@ -83,11 +110,13 @@ pub const Request = struct {
     body: []const u8,
     sender: ?Sender,
     passed: []const ?Value,
+    id: ?Id = null,
 };
 
-/// A fact delivered to an event row's handler or an `on` class: the name it came under, its record,
-/// and what the row's checks passed on (empty for an `on`).
-pub const Firing = struct { name: []const u8, record: Value, passed: []const ?Value = &.{} };
+/// A fact delivered to an event row's handler or an `on` class: the name it came under, its record
+/// (the fact's content), what the row's checks passed on (empty for an `on`), and the content's ID
+/// (set on a step's arrival; null in a check).
+pub const Firing = struct { name: []const u8, record: Value, passed: []const ?Value = &.{}, id: ?Id = null };
 
 /// What a step runs on: exactly one, at the instance's time `at` (ms).
 pub const Arrival = struct {
@@ -139,15 +168,24 @@ pub const Step = struct {
         _ = std.os.wasi.random_get(out.ptr, out.len);
     }
 
-    /// State a fact: `fact` a map {event: "<app>/…", …fields}, under this app's own name. It lands
-    /// with the step's write, or not at all (a failed step); nothing comes back.
-    pub fn state(s: *Step, fact: Value) !void {
+    /// State a fact: `fact` a map {event: "<app>/…", …fields}, under this app's own name; its
+    /// content is the map without `event`. It lands with the step's write, or not at all (a failed
+    /// step). The content's ID comes back.
+    pub fn state(s: *Step, fact: Value) !Id {
         return kernel.state(s.a, fact);
     }
 
+    /// State `id` under `name` (this app's own): nothing stored, nothing hashed. The kernel takes
+    /// an ID it handed into this step — the step's request or firing `id`, a `facts` row's `id`
+    /// (its calls' included), what it stated — or the thread's opening arrival's; any other fails.
+    pub fn stateId(s: *Step, name: []const u8, id: Id) !void {
+        _ = s;
+        return kernel.stateId(name, id);
+    }
+
     /// Look facts up (`kernel.facts`): {name | prefix, after?: place, limit?, latest?} → the rows
-    /// [{name, place: {s, i, thread}, record}], newest last, the facts this step stated so far
-    /// included (at the places its write gives them).
+    /// [{name, place: {s, i, thread}, record, id}] (`id` the content's: `Id.fromValue`), newest
+    /// last, the facts this step stated so far included (at the places its write gives them).
     pub fn facts(s: *Step, query: Value) !Value {
         return kernel.facts(s.a, query);
     }
@@ -310,8 +348,13 @@ pub const Call = struct {
         _ = std.os.wasi.random_get(out.ptr, out.len);
     }
     /// As `Step.state`.
-    pub fn state(c: *Call, fact: Value) !void {
+    pub fn state(c: *Call, fact: Value) !Id {
         return kernel.state(c.a, fact);
+    }
+    /// As `Step.stateId`.
+    pub fn stateId(c: *Call, name: []const u8, id: Id) !void {
+        _ = c;
+        return kernel.stateId(name, id);
     }
     /// As `Step.facts`.
     pub fn facts(c: *Call, query: Value) !Value {
@@ -363,9 +406,14 @@ const kernel = struct {
         return ThreadId.fromCid(c) orelse sk.report("launch: the kernel answered no thread id");
     }
 
-    fn state(a: Allocator, fact: Value) !void {
+    fn state(a: Allocator, fact: Value) !Id {
         const bytes = try cbor.encode(a, fact);
-        if (sk.raw.state(bytes.ptr, n32(bytes.len)) < 0) return sk.failed();
+        const c = try sk.result(a, sk.raw.state, .{ bytes.ptr, n32(bytes.len) });
+        return Id.fromCid(c) orelse sk.report("state: the kernel answered no id");
+    }
+
+    fn stateId(name: []const u8, id: Id) !void {
+        if (sk.raw.stateId(name.ptr, n32(name.len), &id.bytes, n32(id.bytes.len)) < 0) return sk.failed();
     }
 
     fn facts(a: Allocator, query: Value) !Value {
@@ -590,7 +638,7 @@ fn passedOf(a: Allocator, v: ?Value) ![]const ?Value {
 }
 
 /// A request as the kernel hands it on (an arrival's, a read's): {method, path, query, headers,
-/// body, sender?, passed}.
+/// body, sender?, passed, id?}.
 fn requestOf(a: Allocator, v: Value) !Request {
     if (v != .map) return bad("request");
     return .{
@@ -601,12 +649,19 @@ fn requestOf(a: Allocator, v: Value) !Request {
         .body = try bodyOf(v.get("body")),
         .sender = try senderOf(v.get("sender")),
         .passed = try passedOf(a, v.get("passed")),
+        .id = try idOf(v.get("id"), "request id"),
     };
 }
 
 fn firingOf(a: Allocator, v: Value) !Firing {
     if (v != .map) return bad("firing");
-    return .{ .name = Value.str(v.get("name")) orelse return bad("firing"), .record = v.get("record") orelse .null, .passed = try passedOf(a, v.get("passed")) };
+    return .{ .name = Value.str(v.get("name")) orelse return bad("firing"), .record = v.get("record") orelse .null, .passed = try passedOf(a, v.get("passed")), .id = try idOf(v.get("id"), "firing id") };
+}
+
+/// An `id` as handed: absent is null; anything but a dag-cbor sha2-256 link fails the run naming it.
+fn idOf(v: ?Value, comptime what: []const u8) !?Id {
+    const x = v orelse return null;
+    return Id.fromValue(x) orelse bad(what);
 }
 
 /// An arrival: {at, request | firing | launched | continuation}.
@@ -953,6 +1008,54 @@ test "Next and the step output: done, and wait's CIDs and method" {
     const d = try output(a, "f", try s.done(@as(u8, 4)));
     try testing.expectEqual(@as(i128, 4), d.get("next").?.get("done").?.int);
     try testing.expectEqualStrings("f", d.get("fields").?.bytes);
+}
+
+test "P6 (runtime stage B, objects): requestOf and firingOf read `id`; absent is null (a read, a check); Id.fromCid takes a dag-cbor sha2-256 CIDv1 only; a row's id by Id.fromValue" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = try cbor.cidOfValue(a, cbor.string("content"));
+    const id = Id.fromCid(c).?;
+    try testing.expectEqualSlices(u8, c, id.cid());
+    // A request with an id, and one without (a read's).
+    const arr = try requestArrival(a, "hi", null);
+    var q = cbor.MapBuilder.init(a);
+    for (arr.get("request").?.map) |e| try q.put(e.key, e.value);
+    try q.put("id", cbor.cidv(c));
+    var m = cbor.MapBuilder.init(a);
+    try m.put("at", cbor.int(5));
+    try m.put("request", q.value());
+    try testing.expectEqualSlices(u8, c, (try arrivalOf(a, m.value())).kind.request.id.?.cid());
+    try testing.expect((try arrivalOf(a, arr)).kind.request.id == null);
+    // A firing with an id, and one without (a check's).
+    var f = cbor.MapBuilder.init(a);
+    try f.put("name", cbor.string("app/ev"));
+    try f.put("record", cbor.string("rec"));
+    try f.put("passed", .{ .array = &.{} });
+    try testing.expect((try firingOf(a, f.value())).id == null);
+    try f.put("id", cbor.cidv(c));
+    try testing.expectEqualSlices(u8, c, (try firingOf(a, f.value())).id.?.cid());
+    // An id that is no dag-cbor link fails the run naming it.
+    var g = cbor.MapBuilder.init(a);
+    try g.put("name", cbor.string("app/ev"));
+    try g.put("id", .{ .bytes = c });
+    try testing.expectError(error.Reported, firingOf(a, g.value()));
+    // Id.fromCid: a raw-codec CID, another hash, a short one — refused.
+    var raw_cid: [36]u8 = undefined;
+    @memcpy(&raw_cid, c);
+    raw_cid[1] = 0x55;
+    try testing.expect(Id.fromCid(&raw_cid) == null);
+    var other_hash: [36]u8 = undefined;
+    @memcpy(&other_hash, c);
+    other_hash[2] = 0x13;
+    try testing.expect(Id.fromCid(&other_hash) == null);
+    try testing.expect(Id.fromCid(c[0..35]) == null);
+    // A facts row's id; a source row has none.
+    var row = cbor.MapBuilder.init(a);
+    try row.put("name", cbor.string("app/x"));
+    try row.put("id", cbor.cidv(c));
+    try testing.expectEqualSlices(u8, c, Id.fromValue(row.value().get("id")).?.cid());
+    try testing.expect(Id.fromValue((Value{ .map = &.{} }).get("id")) == null);
 }
 
 test "list: the kernel's entries [{name, kind, size}] decode; an entry of another kind fails" {
