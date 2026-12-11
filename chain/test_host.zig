@@ -228,9 +228,9 @@ pub const Host = struct {
         return null;
     }
 
-    /// A rejection through the chain instance: its CHECK, then its recording, committed.
+    /// A rejection through the chain instance: its recording (refused first when not held or proven),
+    /// committed.
     pub fn reject(h: *Host, a: Allocator, txid: [32]u8, reason: []const u8) !?module.Refusal {
-        if (try module.rejectCheck(a, h.reader(), txid)) |r| return r;
         const st = try statement(a, txid, reason);
         switch (try module.rejectRecord(a, h.reader(), txid, reason, st.cid, st.bytes)) {
             .refused => |r| return r,

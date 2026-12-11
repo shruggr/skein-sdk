@@ -1,5 +1,5 @@
 //! The BEEF envelope and pointer record (shruggr/skein#121, #146): how a BEEF that came into a skein
-//! is held. The chain module's transaction check (module.zig, the built-in check `chain.beef`) takes
+//! is held. The chain module's transaction check (module.zig `pointerOf`, under the kernel's `kernel.beef`) takes
 //! the BEEF apart: each transaction stored once as its `bitcoin-tx` block (CID = txid), the merkle
 //! nodes each BUMP reveals as `bitcoin-tx` blocks of 64 bytes, and this pointer record — no raw block.
 //!

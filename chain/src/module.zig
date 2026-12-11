@@ -13,11 +13,12 @@
 //!             the taken ones
 //!   proof     a merkle path for a held transaction: its nodes, proof and proven facts per covered
 //!             leaf, and when the root is our header's, mined and the cascade
-//!   check     the built-in check `chain.beef` (an instance's CHECK): the BEEF proven, taken apart into
-//!             blocks and its pointer record, the envelope where the bytes were; nothing written
-//!   record    the recording at an instance's COMMIT: the chain part for the pointer record the check
-//!             made (fresh transactions, spends, outputs, proofs, statuses, the cascade)
-//!   reject    the rejection's check (`kernel.reject`, the chain instance's CHECK) and its recording at COMMIT
+//!   pointerOf a BEEF's bytes proven, taken apart into blocks and its pointer record, the envelope
+//!             where the bytes were; nothing written (the request's shape is the kernel's kernel.beef)
+//!   record    the recording of a pointer record pointerOf made: the chain part (fresh transactions,
+//!             spends, outputs, proofs, statuses, the cascade)
+//!   reject    the rejection (`kernel.reject`, the chain instance's): refused when the transaction is
+//!             not held or is proven, else its recording
 //!   checkBeef one BEEF whole (the host's `chain.check`): the check and its recording from the same
 //!             reads — the pass and the part — and the subject's status after it
 //!   statusOf  a followed transaction's status as held, with the proof behind its word where it has
@@ -743,12 +744,8 @@ pub fn proof(a: Allocator, r: Reader, txid: [32]u8, path: []const u8) !PartOut {
     return .{ .ok = try v.part() };
 }
 
-// ---------------------------------------------------------------- the transaction check (chain.beef)
+// ---------------------------------------------------------------- the transaction check (a BEEF's bytes)
 
-/// The check's refusal of a package whose body is not a BEEF.
-pub const NOT_A_BEEF_BODY = "the body is not a BEEF (chain.beef takes a request whose whole body is a BEEF)";
-/// The check's refusal of an event record (or any package that is not a request).
-pub const NOT_A_REQUEST = "not a request: chain.beef takes a request whose whole body is a BEEF";
 /// `pointerOf`'s refusal of bytes that start with no BEEF pattern.
 pub const NOT_A_BEEF = "not a BEEF: the bytes start with no BEEF pattern";
 
@@ -956,35 +953,6 @@ fn spvWhy(e: anyerror) []const u8 {
         error.InputsBelowOutputs => "inputs below outputs",
         else => "the BEEF's check failed",
     };
-}
-
-/// What the check came to for a package: the package to hand on (the body replaced by the envelope,
-/// or as received when refused) and the pass or the refusal.
-pub const CheckOut = struct { package: Value, pass: ?Pass = null, refused: ?Refusal = null };
-
-/// The built-in check `chain.beef`: a request record `{kind: "request", payload: {…, body}, …}` whose
-/// WHOLE body is a BEEF (no field of a body is looked into; an event record is refused), proven
-/// (`pointerOf`); passed, the body is replaced by the envelope.
-pub fn check(a: Allocator, r: Reader, package: Value) !CheckOut {
-    const no = struct {
-        fn f(p: Value, why: []const u8) CheckOut {
-            return .{ .package = p, .refused = .{ .status = 400, .code = "ERR_BEEF", .reason = why } };
-        }
-    }.f;
-    if (package != .map) return no(package, "the package is not a map");
-    if (!std.mem.eql(u8, package.getText("kind") orelse "", "request")) return no(package, NOT_A_REQUEST);
-    const payload = package.get("payload") orelse return no(package, "a request with no payload");
-    const body = payload.getBytes("body") orelse return no(package, NOT_A_BEEF_BODY);
-    if (beef.recognize(body) == null) return no(package, NOT_A_BEEF_BODY);
-    const got = switch (try pointerOf(a, r, body)) {
-        .refused => |x| return .{ .package = package, .refused = x },
-        .pass => |x| x,
-    };
-    const p = try a.alloc(Entry, payload.map.len);
-    for (payload.map, p) |e, *o| o.* = .{ .key = e.key, .value = if (std.mem.eql(u8, e.key, "body")) got.envelope else e.value };
-    const m = try a.alloc(Entry, package.map.len);
-    for (package.map, m) |e, *o| o.* = .{ .key = e.key, .value = if (std.mem.eql(u8, e.key, "payload")) .{ .map = p } else e.value };
-    return .{ .package = .{ .map = m }, .pass = got };
 }
 
 // ---------------------------------------------------------------- the recording at an instance's COMMIT
@@ -1213,13 +1181,6 @@ fn rejectRefusal(v: *View, txid: [32]u8) !?Refusal {
     if ((try read.status(v.reader(), v.a, txid)) == .proven) return .{ .status = 409, .code = "ERR_PROVEN", .reason = "Proven: the transaction is proven on our chain (a proof overrides a rejection)" };
     if (try hasProvenDescendant(v, txid)) return .{ .status = 409, .code = "ERR_PROVEN", .reason = "Proven: a descendant of the transaction is proven on our chain" };
     return null;
-}
-
-/// The rejection's check (`kernel.reject`, the chain instance's CHECK): a rejection of `txid` is refused when it is
-/// not held (404), or it or a descendant is proven on our chain (409). Nothing is written.
-pub fn rejectCheck(a: Allocator, r: Reader, txid: [32]u8) !?Refusal {
-    var v = View.init(a, r, false);
-    return rejectRefusal(&v, txid);
 }
 
 /// The rejection's recording at the chain instance's COMMIT: `chain/tx/<txid>` rejected, linking the
