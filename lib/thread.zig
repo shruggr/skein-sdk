@@ -389,8 +389,8 @@ pub const Call = struct {
     }
 
     /// Key work (design section 6): a BRC-100 request frame (8, 11, 12, 13, 15) → the identity of
-    /// the signing thread the kernel launches for it when the step ends; the host answers it, the
-    /// kernel checks the answer where it can. Only the holder of the kernel service `signer` (the
+    /// the signing thread the kernel launches for it when the step ends; its one step asks the
+    /// instance's wallet, and the kernel checks the answer where it can. Only the holder of the kernel service `signer` (the
     /// signer app) may; every other program asks the signer app (lib/signer.zig) and waits on the
     /// thread. Refused in a check and a read.
     pub fn sign(c: *Call, frame: []const u8) !ThreadId {

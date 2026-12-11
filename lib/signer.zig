@@ -1,7 +1,8 @@
 //! Key work for a program (skein next, design sections 6 and 2f): each key operation is a LAUNCHED
-//! signing thread. A step asks the signer app to launch it (`launch`: a BRC-100 request frame, the
-//! frames `brc100`'s) and waits on the thread; the method the wait names gets the thread's outcome
-//! in its continuation, read with `outcome`:
+//! signing thread, whose one step asks the instance's wallet (kernel-app stage 8). A step asks the
+//! signer app to launch it (`launch`: a BRC-100 request frame, the frames `brc100`'s) and waits on
+//! the thread; the method the wait names gets the thread's outcome in its continuation, read with
+//! `outcome`:
 //!
 //!   fn start(f: *F, arr: sk.Arrival, s: *sk.Step) !sk.Next {
 //!       const t = try signer.launch(s, frame);
@@ -14,7 +15,7 @@
 //!       }
 //!   }
 //!
-//! The key operations the host answers are BRC-100 8 getPublicKey, 11 encrypt, 12 decrypt,
+//! The key operations the instance's wallet answers are BRC-100 8 getPublicKey, 11 encrypt, 12 decrypt,
 //! 13 createHmac, 15 createSignature (over a digest); every verdict (verifySignature, verifyHmac) is
 //! the program's own, with bsvz. What needs no private key needs no thread: the identity is the
 //! step's `self.identity`.
@@ -137,7 +138,7 @@ pub fn launchAny(c: anytype, frame: []const u8) !sk.ThreadId {
 /// What a signing thread ended with: `ok` its result's bytes (`body`: the DER signature, the
 /// 33-byte key, the ciphertext, the plaintext, the HMAC) and `check` — "verified" (the kernel
 /// verified the signature or the key against the instance's key) or "host" (an answer the kernel
-/// cannot check, recorded as the host's); or `failed` with why (the wallet's error, or a returned
+/// cannot check, recorded as the host's wallet's answer); or `failed` with why (the wallet's error, or a returned
 /// signature that did not verify).
 pub const Outcome = union(enum) {
     ok: struct { body: []const u8, check: []const u8 },
