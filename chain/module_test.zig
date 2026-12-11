@@ -1333,6 +1333,71 @@ test "a proven double spend: the held unproven spender of the same output lost t
     try expectNoRaw(&w.h);
 }
 
+test "checkBeef: the check and its recording in one call — the same part as the recording of the check's pass, the subject's status and version after it; a refusal as the check's; run again over the chain it wrote, the same status and no write" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try World.init(a);
+    const m = try minedFund(&w, 0xd, 1);
+    const x = try spend(a, m.tx, &.{0}, 0xd1);
+    const bytes = try beefV2(a, x.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = x } });
+    const got = (try module.checkBeef(a, w.h.reader(), bytes)).pass;
+    try std.testing.expectEqualSlices(u8, &x.txid, &got.pass.txid);
+    try expectSamePart(try recordOf(&w, try passOf(try w.h.check(a, bytes))), got.part);
+    try std.testing.expectEqualStrings("pending", got.status);
+    try std.testing.expectEqual(@as(u64, 1), got.version);
+    try w.h.commit(got.part);
+    try w.expectWord("pending", x);
+    const again = (try module.checkBeef(a, w.h.reader(), bytes)).pass;
+    try std.testing.expectEqual(@as(usize, 0), again.part.writes.len);
+    try std.testing.expectEqualStrings("pending", again.status);
+    try std.testing.expectEqual(@as(u64, 1), again.version);
+    // A second spend of the same output: the check's refusal, as it is.
+    const y = try spend(a, m.tx, &.{0}, 0xd2);
+    const r = (try module.checkBeef(a, w.h.reader(), try beefV2(a, y.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = y } }))).refused;
+    try std.testing.expectEqualStrings("ERR_SPENT", r.code);
+}
+
+test "statusOf: a followed transaction's status as held — pending with no proof; mined with its BUMP and header (the BUMP covers it under the header's root, the header meets its target); lost with the proven spender's bytes, BUMP and header; an output spent with its spender's bytes; not held: null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try World.init(a);
+    const m = try minedFund(&w, 0xe, 1);
+    const x = try spend(a, m.tx, &.{0}, 0xe1);
+    try w.submit(try beefV2(a, x.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = x } }));
+    try std.testing.expect((try module.statusOf(a, w.h.reader(), filler(0xe0), null)) == null);
+    const px = (try module.statusOf(a, w.h.reader(), x.txid, null)).?;
+    try std.testing.expectEqualStrings("pending", px.get("record").?.getText("status").?);
+    try std.testing.expect(px.get("proof") == null);
+    try std.testing.expectEqualSlices(u8, x.raw, px.getBytes("tx").?);
+    // Mined: the BUMP and the header.
+    const pm = (try module.statusOf(a, w.h.reader(), m.tx.txid, null)).?;
+    try std.testing.expectEqualStrings("mined", pm.get("record").?.getText("status").?);
+    const pr = pm.get("proof").?;
+    var cur: usize = 0;
+    const mp = try MerklePath.parseFromCursor(a, pr.getBytes("bump").?, &cur);
+    const head = try hdr.Header.parse(pr.getBytes("header").?);
+    try std.testing.expectEqualSlices(u8, &head.merkle_root, &beef.rootFor(a, mp, m.tx.txid).?);
+    try std.testing.expect(hdr.powOk(pr.getBytes("header").?[0..80]));
+    // The output m.0, spent by x.
+    const po = (try module.statusOf(a, w.h.reader(), m.tx.txid, 0)).?;
+    try std.testing.expectEqualStrings("spent", po.get("record").?.getText("state").?);
+    try std.testing.expectEqualSlices(u8, x.raw, po.getBytes("spender").?);
+    // A proven double spend: x lost to y, with y's bytes, BUMP and header.
+    const y = try spend(a, m.tx, &.{0}, 0xe2);
+    const leaves = [_][32]u8{ y.txid, filler(0xe2) };
+    const h = try w.block(&leaves);
+    try w.submit(try beefV2(a, y.txid, &.{try pathOf(a, h, &leaves, 0)}, &.{.{ .tx = y, .bump = 0 }}));
+    const pl = (try module.statusOf(a, w.h.reader(), x.txid, null)).?;
+    try std.testing.expectEqualStrings("lost", pl.get("record").?.getText("status").?);
+    try std.testing.expectEqualSlices(u8, y.raw, pl.getBytes("spender").?);
+    var c2: usize = 0;
+    const yp = try MerklePath.parseFromCursor(a, pl.get("proof").?.getBytes("bump").?, &c2);
+    try std.testing.expect(beef.rootFor(a, yp, y.txid) != null);
+    try std.testing.expect(pl.getUint("version").? > px.getUint("version").?);
+}
+
 test "Q-K: a rejection's part relies on the rejected transaction's output facts and its descendants' status facts — a spender added, or a descendant proven, in between refuses it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

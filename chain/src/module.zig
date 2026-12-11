@@ -18,6 +18,10 @@
 //!   record    the recording at an instance's COMMIT: the chain part for the pointer record the check
 //!             made (fresh transactions, spends, outputs, proofs, statuses, the cascade)
 //!   reject    the rejection's check (`kernel.reject`, the chain instance's CHECK) and its recording at COMMIT
+//!   checkBeef one BEEF whole (the host's `chain.check`): the check and its recording from the same
+//!             reads — the pass and the part — and the subject's status after it
+//!   statusOf  a followed transaction's status as held, with the proof behind its word where it has
+//!             one (the host's status deliveries)
 //!
 //! Every root compared with our header is a reliance on that height's header fact; every status fact a
 //! decision read is a reliance (a write over it, or a fact a decision stood on, refuses the part when
@@ -1091,6 +1095,115 @@ pub fn recordBeef(a: Allocator, r: Reader, pointer: []const u8, blocks: read.Blo
     }
     try settle(&v);
     return .{ .ok = .{ .part = try v.part(), .txid = subject } };
+}
+
+// ---------------------------------------------------------------- one BEEF, whole (the host's chain.check)
+
+/// What `checkBeef` came to for one BEEF: the check's pass, the WHOLE HALF — the recording of that pass
+/// over the same reads (the writes with their base versions, the reliances, the blocks) — and the
+/// subject's status after it: its `chain/tx/<txid>` version and word.
+pub const Beefed = union(enum) {
+    pass: struct { pass: Pass, part: Part, version: u64, status: []const u8 },
+    refused: Refusal,
+};
+
+/// One BEEF's bytes, the check and its recording in one call (kernel-app section 6: one tool, one
+/// rule, for a route's check and for a step's submit): `pointerOf`, then `recordBeef` over the blocks
+/// the check made, from the chain as the same reader stands. Nothing is written: the caller keeps the
+/// part with the call and writes it with the step that carries it (its bases and reliances the
+/// conditions of that write). Run again from a fresh read, the scripts the first run passed are not
+/// run again (the host's validated set, `Reader.validated`).
+pub fn checkBeef(a: Allocator, r: Reader, bytes: []const u8) !Beefed {
+    const p = switch (try pointerOf(a, r, bytes)) {
+        .refused => |x| return .{ .refused = x },
+        .pass => |x| x,
+    };
+    const Both = struct {
+        blocks: []const Block,
+        r: Reader,
+        fn get(ptr: *anyopaque, al: Allocator, cid: []const u8) anyerror!?[]const u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            for (s.blocks) |x| if (std.mem.eql(u8, x.cid, cid)) return x.bytes;
+            return s.r.get(al, cid);
+        }
+    };
+    var both = Both{ .blocks = p.blocks, .r = r };
+    const part = switch (try recordBeef(a, r, p.pointer, .{ .ptr = &both, .getFn = Both.get })) {
+        .refused => |x| return .{ .refused = x },
+        .ok => |x| x.part,
+    };
+    const name = try facts.txName(a, p.txid);
+    var version: u64 = 0;
+    var rec_cid: ?[]const u8 = null;
+    for (part.writes) |w| if (std.mem.eql(u8, w.name, name)) {
+        version = if (rec_cid == null) w.base + 1 else version + 1;
+        rec_cid = w.cid;
+    };
+    var word: ?[]const u8 = null;
+    if (rec_cid) |c| {
+        for (part.blocks) |b| if (std.mem.eql(u8, b.cid, c)) {
+            word = (try cbor.decode(a, b.bytes)).getText("status");
+            break;
+        };
+    } else if (try r.latest(a, name)) |f| {
+        version = f.version;
+        word = f.record.getText("status");
+    }
+    return .{ .pass = .{ .pass = p, .part = part, .version = version, .status = word orelse return error.BadRecord } };
+}
+
+// ---------------------------------------------------------------- a followed transaction's status
+
+/// A followed transaction's status as the chain holds it now, for the instances following it (the
+/// host's status deliveries; kernel-app section 6): dag-cbor-ready
+/// `{txid: bytes(32), version, record, tx: bytes, vout?, proof?: {bump: bytes (BRC-74), header:
+/// bytes(80)}, spender?: bytes}`.
+///   - no `vout`: `chain/tx/<txid>` — its latest version and record. Mined: the BUMP that proves it
+///     on our best chain and that block's header. Lost: the proven spender's bytes, its BUMP and
+///     header. Every other word (pending, rejected, the cascade, pending after a reorg) carries no
+///     proof: it is the chain's word.
+///   - `vout`: `chain/output/<txid>.<vout>` — its latest version and record; spent, the spender's
+///     bytes. Rolled back carries nothing more.
+/// The transaction's own bytes go with each, so its receiver needs nothing stored to check a spend.
+/// null: the transaction is not held, or the output has no fact.
+pub fn statusOf(a: Allocator, r: Reader, txid: [32]u8, vout: ?u32) !?Value {
+    const raw = (try read.txBytes(r, a, txid)) orelse return null;
+    const f = (if (vout) |o| try r.latest(a, try facts.outputName(a, txid, o)) else try read.txFact(r, a, txid)) orelse return null;
+    var m: std.ArrayList(Entry) = .empty;
+    try m.appendSlice(a, &.{
+        .{ .key = "txid", .value = .{ .bytes = try a.dupe(u8, &txid) } },
+        .{ .key = "version", .value = .{ .uint = f.version } },
+        .{ .key = "record", .value = f.record },
+        .{ .key = "tx", .value = .{ .bytes = raw } },
+    });
+    if (vout) |o| {
+        try m.append(a, .{ .key = "vout", .value = .{ .uint = o } });
+        if (std.mem.eql(u8, f.record.getText("state") orelse "", "spent")) {
+            const by = facts.txOfLink(f.record.get("spentBy")) orelse return error.BadRecord;
+            try m.append(a, .{ .key = "spender", .value = .{ .bytes = (try read.txBytes(r, a, by)) orelse return error.BadRecord } });
+        }
+        return .{ .map = m.items };
+    }
+    const word = f.record.getText("status") orelse return error.BadRecord;
+    if (std.mem.eql(u8, word, "mined")) {
+        if (try proofValue(a, r, txid)) |p| try m.append(a, .{ .key = "proof", .value = p });
+    } else if (std.mem.eql(u8, word, "lost")) {
+        const by = facts.txOfLink(f.record.get("by")) orelse return error.BadRecord;
+        try m.append(a, .{ .key = "spender", .value = .{ .bytes = (try read.txBytes(r, a, by)) orelse return error.BadRecord } });
+        if (try proofValue(a, r, by)) |p| try m.append(a, .{ .key = "proof", .value = p });
+    }
+    return .{ .map = m.items };
+}
+
+/// The BUMP proving `txid` on our best chain and that block's raw header, or null: not proven there.
+fn proofValue(a: Allocator, r: Reader, txid: [32]u8) !?Value {
+    const p = (try read.proofOf(r, a, txid)) orelse return null;
+    const mp = (try read.pathFor(a, r.blocks(), p.root, p.height, txid, p.pos)) orelse return null;
+    const head = (try r.get(a, &store.hashCid(.block, p.hash))) orelse return error.BadRecord;
+    return .{ .map = try a.dupe(Entry, &.{
+        .{ .key = "bump", .value = .{ .bytes = try mp.bytes(a) } },
+        .{ .key = "header", .value = .{ .bytes = head } },
+    }) };
 }
 
 // ---------------------------------------------------------------- a rejection (kernel.reject)
