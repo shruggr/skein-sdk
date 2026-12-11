@@ -227,6 +227,18 @@ pub const Step = struct {
     pub fn callAs(s: *Step, ref: []const u8, name: []const u8, arg: anytype) !Value {
         return kernel.call(s.a, ref, name, arg);
     }
+
+    /// Hand a BEEF to the chain (kernel-app section 6: the one chain call, as a route's `kernel.beef`
+    /// hands its body): the chain checks it and works out what it would record, and that rides this
+    /// step's write — all of it lands with the step, or none of it (a failed step lands nothing of
+    /// it). Passed: the instance follows the transaction (`kernel/chain/tx/<txid hex>`; `on` that
+    /// name hears its statuses), and the step is handed its txid and its status after the BEEF.
+    /// Refused: the chain's word (ERR_SPENT, ERR_HELD, ERR_BEEF, …). Any number per step; a later
+    /// BEEF may spend what an earlier one of the step carried. Only an app holding the kernel
+    /// service `chain`.
+    pub fn submit(s: *Step, beef: []const u8) !Submitted {
+        return kernel.submit(s.a, beef);
+    }
 };
 
 /// A class: fields `F` and `methods`, a struct literal of `fn (*F, Arrival, *Step) anyerror!Next`,
@@ -286,6 +298,11 @@ pub const Check = struct {
     pub fn call(c: *Check, ref: []const u8, arg: anytype) !Value {
         return kernel.call(c.a, ref, null, arg);
     }
+    /// As `Step.submit`: what the chain would record rides the write of the step that admits the
+    /// request (as a route's `kernel.beef`'s does), and that step follows the transaction.
+    pub fn submit(c: *Check, beef: []const u8) !Submitted {
+        return kernel.submit(c.a, beef);
+    }
 };
 
 /// What a check is handed: a request row's request (no `passed`: checks run before the handler), or
@@ -302,6 +319,12 @@ pub const CheckInput = struct {
 };
 
 pub const Refuse = struct { status: u16, code: ?[]const u8 = null, reason: []const u8 };
+/// A BEEF the chain passed (`submit`): its subject's txid (display order: its hex names
+/// `kernel/chain/tx/<txid hex>`), and that transaction's status after the BEEF — the version of the
+/// chain's `chain/tx/<txid>` and its word (pending, mined, …).
+pub const Passed = struct { txid: [32]u8, version: u64, status: []const u8 };
+/// What `submit` came to: passed, or the chain's refusal as it is.
+pub const Submitted = union(enum) { pass: Passed, refused: Refuse };
 /// A check's answer: pass, handing `value` on to the handler (`passed`), or refuse.
 pub const Verdict = union(enum) { pass: ?Value, refuse: Refuse };
 
@@ -387,6 +410,10 @@ pub const Call = struct {
     pub fn callAs(c: *Call, ref: []const u8, name: []const u8, arg: anytype) !Value {
         return kernel.call(c.a, ref, name, arg);
     }
+    /// As `Step.submit` (from a check: as `Check.submit`): part of the caller's step or check.
+    pub fn submit(c: *Call, beef: []const u8) !Submitted {
+        return kernel.submit(c.a, beef);
+    }
 
     /// Key work (design section 6): a BRC-100 request frame (8, 11, 12, 13, 15) → the identity of
     /// the signing thread the kernel launches for it when the step ends; its one step asks the
@@ -442,6 +469,24 @@ const kernel = struct {
 
     fn remove(path: []const u8) !void {
         if (sk.raw.remove(path.ptr, n32(path.len)) < 0) return sk.failed();
+    }
+
+    fn submit(a: Allocator, beef: []const u8) !Submitted {
+        const out = try sk.result(a, sk.raw.submit, .{ beef.ptr, n32(beef.len) });
+        const v = cbor.decode(a, out) catch return sk.report("submit: the answer is not dag-cbor");
+        if (v.get("refused")) |r| return .{ .refused = .{
+            .status = std.math.cast(u16, Value.intOf(r.get("status")) orelse 0) orelse 0,
+            .code = Value.str(r.get("code")),
+            .reason = Value.str(r.get("reason")) orelse "",
+        } };
+        const p = v.get("pass") orelse return sk.report("submit: the answer is neither pass nor refused");
+        const txid = Value.bytesOf(p.get("txid")) orelse return sk.report("submit: the pass names no txid");
+        if (txid.len != 32) return sk.report("submit: the pass's txid is not 32 bytes");
+        return .{ .pass = .{
+            .txid = txid[0..32].*,
+            .version = std.math.cast(u64, Value.intOf(p.get("version")) orelse 0) orelse 0,
+            .status = Value.str(p.get("status")) orelse return sk.report("submit: the pass names no status"),
+        } };
     }
 
     fn call(a: Allocator, ref: []const u8, name: ?[]const u8, arg: anytype) !Value {
