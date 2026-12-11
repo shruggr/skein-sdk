@@ -21,7 +21,9 @@
 //!
 //! A result frame (go-sdk serializer.WriteResultFrame): 0 ‖ the result (getPublicKey the 33-byte
 //! key, createSignature the DER signature, encrypt/decrypt the bytes, createHmac the 32-byte HMAC,
-//! verifyHmac/verifySignature one byte), or an error code ≠ 0 ‖ varint ‖ message ‖ varint ‖ stack.
+//! verifyHmac/verifySignature nothing: a valid one is the 0 alone, an invalid one an error frame, as
+//! go-sdk's SerializeVerifyHMACResult / SerializeVerifySignatureResult and ts-sdk's
+//! WalletWireProcessor answer), or an error code ≠ 0 ‖ varint ‖ message ‖ varint ‖ stack.
 const std = @import("std");
 const bsvz = @import("bsvz");
 const ec = bsvz.primitives.ec;
@@ -396,13 +398,14 @@ pub fn result(frame: []const u8) Result {
 
 /// Whether `body` (a result frame's bytes after the 0) is the shape `op` answers with:
 /// getPublicKey a compressed key, createSignature a DER sequence, createHmac 32 bytes,
-/// verifyHmac/verifySignature one byte 0 or 1, encrypt/decrypt any bytes.
+/// verifyHmac/verifySignature nothing (valid; an invalid one is an error frame — go-sdk and ts-sdk
+/// both), encrypt/decrypt any bytes.
 pub fn resultShape(op: Op, body: []const u8) bool {
     return switch (op) {
         .get_public_key => body.len == 33 and (body[0] == 2 or body[0] == 3),
         .create_signature => body.len >= 8 and body[0] == 0x30,
         .create_hmac => body.len == 32,
-        .verify_hmac, .verify_signature => body.len == 1 and body[0] <= 1,
+        .verify_hmac, .verify_signature => body.len == 0,
         .encrypt, .decrypt => true,
     };
 }
@@ -554,4 +557,11 @@ test "result frames: ok, the wallet's error, the shapes" {
     try testing.expect(resultShape(.create_hmac, &([_]u8{1} ** 32)));
     try testing.expect(!resultShape(.create_signature, "\x31\x06abcdef"));
     try testing.expect(resultShape(.encrypt, ""));
+    // A valid verify is the 0 alone (go-sdk SerializeVerifyHMACResult / SerializeVerifySignatureResult
+    // return nothing; ts-sdk's WalletWireProcessor writes only the 0); a byte after it is no answer.
+    for ([_]Op{ .verify_hmac, .verify_signature }) |op| {
+        try testing.expect(resultShape(op, result(&.{0}).ok));
+        try testing.expect(!resultShape(op, &.{1}));
+        try testing.expect(!resultShape(op, &.{0}));
+    }
 }
