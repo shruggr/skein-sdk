@@ -116,16 +116,25 @@ Each function is handed a context. Every context has `a` (an allocator for the r
 - `sk.Arrival`: `{at, kind}`, `at` the time in milliseconds; `kind` one of `request: sk.Request`,
   `firing: sk.Firing`, `launched: {value}`, `continuation: {outcomes: []sk.Outcome}`.
 - `sk.Request`: `{method, path, query, headers, body, sender: ?{key, scheme}, passed, id}`. `body` is
-  bytes. `passed` is what each of the row's checks passed on, in order.
-- `sk.Firing`: `{name, record, passed, id}`: a fact that started the thread (`on`, or an event row).
-- `sk.CheckInput`: the request's fields and the `row`, or `firing` for an event row.
+  bytes. `passed` is what each of the row's checks passed on, in order. On a row that names
+  `kernel.beef`, `body` is the BEEF's exact bytes as sent (parse them with `chain.beef.parse`), and
+  kernel.beef's entry in `passed` is the chain's pass.
+- `sk.Passed`: `{txid, version, status}`; `sk.Passed.of(req.passed[i])` reads kernel.beef's entry
+  (null: not a pass).
+- `sk.Firing`: `{name, record, passed, id, sender}`: a fact that started the thread (`on`, an event
+  row, or a subscription's delivery from another instance). For a delivery, `name` is the route,
+  `record` is `{source, name, version, cid, record}`, and `sender` is the signer when the fact is a
+  signed request record addressed to this instance, else null. An `on` or an event row's firing has
+  no sender.
+- `sk.CheckInput`: the request's fields and the `row`; for a delivery, `firing` and `sender`; for an
+  event row, `firing`.
 - `sk.Verdict`: `.pass = ?Value` or `.refuse = sk.Refuse{status, code?, reason}`.
 - `sk.Next`: `.done = Value` or `.wait = {threads, method}`, made with `s.done(v)` and
   `s.wait(threads, "method")`.
 - `sk.Outcome`: `.value = Value` or `.failed = {kind, message}`.
 - `sk.Submitted`: `.pass = {txid, version, status}` or `.refused = sk.Refuse`.
 - `sk.Id`, `sk.ThreadId`: a content's ID and a thread's ID.
-<!-- lib/thread.zig:54-146, 316-336 -->
+<!-- lib/thread.zig:54-153, 323-362 -->
 
 ## Use it
 
@@ -153,7 +162,7 @@ APPS.md §13 has a complete `build.zig` and `build.zig.zon` that build an app fo
 zig build test         # every module's tests, the chain's, and the wallet's vector corpus, natively
 zig build test-wasm    # the wallet's and the MST's tests built for wasm32-wasi, under Node's WASI
 ```
-<!-- run at rt-b feb012c: 107/108 tests passed, 1 skipped (a test that reads CHAIN_HEADERS_MAINNET,
+<!-- run at rt-b a14d9db: 108/109 tests passed, 1 skipped (a test that reads CHAIN_HEADERS_MAINNET,
 chain/src/daa.zig:360) -->
 
 bsvz is pinned to `opldotdev/bsvz` `main` at `04f154a` (`build.zig.zon`) and fetched for every build.
