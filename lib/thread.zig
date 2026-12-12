@@ -744,18 +744,146 @@ pub fn arrivalOf(a: Allocator, v: Value) !Arrival {
     if (v.get("request")) |r| return .{ .at = at, .kind = .{ .request = try requestOf(a, r) } };
     if (v.get("firing")) |f| return .{ .at = at, .kind = .{ .firing = try firingOf(a, f) } };
     if (v.get("launched")) |l| return .{ .at = at, .kind = .{ .launched = .{ .value = l.get("value") orelse .null } } };
-    if (v.get("continuation")) |c| {
-        const os = c.get("outcomes") orelse return bad("continuation");
-        if (os != .array) return bad("continuation");
-        const out = try a.alloc(Outcome, os.array.len);
-        for (os.array, out) |x, *o| {
-            if (x.get("failed")) |f| {
-                o.* = .{ .failed = .{ .kind = Value.str(f.get("kind")) orelse "", .message = Value.str(f.get("message")) orelse "" } };
-            } else o.* = .{ .value = x.get("value") orelse return bad("continuation") };
-        }
-        return .{ .at = at, .kind = .{ .continuation = .{ .outcomes = out } } };
-    }
+    if (v.get("continuation")) |c| return .{ .at = at, .kind = .{ .continuation = .{ .outcomes = try outcomesOf(a, c) } } };
     return bad("arrival");
+}
+
+/// A continuation's {outcomes: [{value} | {failed: {kind, message}}]}.
+fn outcomesOf(a: Allocator, c: Value) ![]const Outcome {
+    const os = c.get("outcomes") orelse return bad("continuation");
+    if (os != .array) return bad("continuation");
+    const out = try a.alloc(Outcome, os.array.len);
+    for (os.array, out) |x, *o| {
+        if (x.get("failed")) |f| {
+            o.* = .{ .failed = .{ .kind = Value.str(f.get("kind")) orelse "", .message = Value.str(f.get("message")) orelse "" } };
+        } else o.* = .{ .value = x.get("value") orelse return bad("continuation") };
+    }
+    return out;
+}
+
+/// A STEP AS AN APP READS IT: the `record` of a `kernel/step` row, or of a `kernel/thread/<T>` row
+/// at place 0 (`facts`). A step is the contract between the kernel and the host — the time of the
+/// call that made it (`at`, ms), the fuel its programs used (0: a kernel step), its own arrival, its
+/// statements, whether it ended its thread and the answer it gave a request's client — and the
+/// kernel hands all of it in that one row; the kernel's own part is not handed.
+///
+/// The walk from a fact to what caused it: the fact's row's version {tick, i} → the step at that
+/// tick (`facts {name: "kernel/step", after: {tick, i: -1}, limit: 1}`; `stepQuery`) → its
+/// `thread` → that thread's first row (`facts {name: "kernel/thread/<thread>", limit: 1}`;
+/// `threadQuery`): a request thread's admitting step, its arrival the request — its proven sender
+/// and its body.
+pub const StepRecord = struct {
+    tick: i64,
+    /// The step before it (null: the instance's first).
+    parent: ?Id,
+    thread: ThreadId,
+    at: i64,
+    fuel: u64,
+    arrival: StepArrival,
+    /// What it stated, in place order (place = index + 1).
+    facts: []const StepFact,
+    ended: bool,
+    /// The answer a request thread's ending step gave its client ({status, type?, headers?, body,
+    /// signature?}); null for any other step.
+    client: ?Value,
+};
+
+/// One statement of a step: the fact's name and its content's ID.
+pub const StepFact = struct { name: []const u8, id: Id };
+
+/// What a step ran on, as its handler was handed it: a request (an admitting step's: no `passed`,
+/// the door's verdicts are the kernel's own), a delivery (an admitting step's), the chain's status
+/// record (`answer`), the image record (the instance's first step), a due call's "continue now"
+/// (`due`), or the outcomes of the threads a woken step waited for (`continuation`).
+pub const StepArrival = union(enum) {
+    request: Request,
+    firing: Firing,
+    answer: Value,
+    image: Value,
+    due,
+    continuation: []const Outcome,
+};
+
+/// A thread's opening as an app reads it: the `record` of a `kernel/thread/<T>` row at a place > 0
+/// (a step that opened T, or woke it). `firing`: the fact that set T going, as T's first step is
+/// handed it; `launched`: the value a launch set it going on; `record` the opening as a whole.
+pub const Opening = struct { firing: ?Firing = null, launched: ?Value = null, record: Value };
+
+/// A `kernel/step` row's record (or a `kernel/thread/<T>` row's at place 0) as a StepRecord.
+pub fn stepRecordOf(a: Allocator, v: Value) !StepRecord {
+    if (v != .map) return bad("step");
+    const int = struct {
+        fn of(x: ?Value) !i64 {
+            return std.math.cast(i64, Value.intOf(x) orelse return bad("step")) orelse return bad("step");
+        }
+    };
+    const arr = v.get("arrival") orelse return bad("step");
+    if (arr != .map or arr.map.len != 1) return bad("step arrival");
+    const k = arr.map[0];
+    const arrival: StepArrival = if (eql(u8, k.key, "request"))
+        .{ .request = try requestOf(a, k.value) }
+    else if (eql(u8, k.key, "firing"))
+        .{ .firing = try firingOf(a, k.value) }
+    else if (eql(u8, k.key, "answer"))
+        .{ .answer = k.value }
+    else if (eql(u8, k.key, "image"))
+        .{ .image = k.value }
+    else if (eql(u8, k.key, "due"))
+        .due
+    else if (eql(u8, k.key, "continuation"))
+        .{ .continuation = try outcomesOf(a, k.value) }
+    else
+        return bad("step arrival");
+    const fs = v.get("facts") orelse return bad("step");
+    if (fs != .array) return bad("step");
+    const facts = try a.alloc(StepFact, fs.array.len);
+    for (fs.array, facts) |x, *f| f.* = .{ .name = Value.str(x.get("name")) orelse return bad("step"), .id = Id.fromValue(x.get("id")) orelse return bad("step") };
+    const fuel = try int.of(v.get("fuel"));
+    if (fuel < 0) return bad("step");
+    const ended = v.get("ended") orelse return bad("step");
+    if (ended != .bool) return bad("step");
+    return .{
+        .tick = try int.of(v.get("tick")),
+        .parent = if (v.get("parent")) |p| Id.fromValue(p) orelse return bad("step") else null,
+        .thread = ThreadId.fromCid(Value.cidOf(v.get("thread")) orelse return bad("step")) orelse return bad("step"),
+        .at = try int.of(v.get("at")),
+        .fuel = @intCast(fuel),
+        .arrival = arrival,
+        .facts = facts,
+        .ended = ended.bool,
+        .client = v.get("client"),
+    };
+}
+
+/// A `kernel/thread/<T>` row's record at a place > 0 as an Opening.
+pub fn openingOf(a: Allocator, v: Value) !Opening {
+    if (v != .map) return bad("opening");
+    const arr = v.get("arrival") orelse return .{ .record = v };
+    if (arr.get("firing")) |f| return .{ .firing = try firingOf(a, f), .record = v };
+    if (arr.get("launched")) |l| return .{ .launched = l.get("value") orelse .null, .record = v };
+    return .{ .record = v };
+}
+
+/// The query of the step at `tick` (a fact's version's): {name: "kernel/step", after: {tick, i:
+/// -1}, limit: 1}.
+pub fn stepQuery(a: Allocator, tick: i64) !Value {
+    var after = cbor.MapBuilder.init(a);
+    try after.put("tick", cbor.int(tick));
+    try after.put("i", cbor.int(-1));
+    var q = cbor.MapBuilder.init(a);
+    try q.put("name", cbor.string("kernel/step"));
+    try q.put("after", after.value());
+    try q.put("limit", cbor.int(1));
+    return q.value();
+}
+
+/// The query of thread `t`'s first row (a request thread's: its admitting step): {name:
+/// "kernel/thread/<t>", limit: 1}.
+pub fn threadQuery(a: Allocator, t: ThreadId) !Value {
+    var q = cbor.MapBuilder.init(a);
+    try q.put("name", cbor.string(try std.mem.concat(a, u8, &.{ "kernel/thread/", try cbor.cidm.format(a, t.cid()) })));
+    try q.put("limit", cbor.int(1));
+    return q.value();
 }
 
 /// A check's argument: a request row's {row, method, path, query, headers, body, sender?}, an event
@@ -1130,6 +1258,97 @@ test "Next and the step output: done, and wait's CIDs and method" {
     const d = try output(a, "f", try s.done(@as(u8, 4)));
     try testing.expectEqual(@as(i128, 4), d.get("next").?.get("done").?.int);
     try testing.expectEqualStrings("f", d.get("fields").?.bytes);
+}
+
+test "plan-ka-step-contract: a step as an app reads it — {tick, parent?, thread, at, fuel, arrival, facts, ended, client?} decodes, each kind of arrival; an opening's firing and launch; the walk's two queries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const key = [_]u8{2} ++ [_]u8{7} ** 32;
+    const link = [_]u8{ 0x01, 0x71, 0x12, 0x20 } ++ [_]u8{9} ** 32;
+    const base = struct {
+        fn step(al: Allocator, arrival: Value, client: ?Value) !Value {
+            var f = cbor.MapBuilder.init(al);
+            try f.put("name", cbor.string("app/x"));
+            try f.put("id", .{ .cid = &link });
+            var m = cbor.MapBuilder.init(al);
+            try m.put("tick", cbor.int(12));
+            try m.put("parent", .{ .cid = &link });
+            try m.put("thread", .{ .cid = &link });
+            try m.put("at", cbor.int(1764547200000));
+            try m.put("fuel", cbor.int(80517));
+            try m.put("arrival", arrival);
+            try m.put("facts", .{ .array = try al.dupe(Value, &.{f.value()}) });
+            try m.put("ended", .{ .bool = client != null });
+            try m.put("client", client);
+            return m.value();
+        }
+    };
+    // An admitting step: the request, its sender and body.
+    const req = (try requestArrival(a, "the body", key)).get("request").?;
+    var ra = cbor.MapBuilder.init(a);
+    try ra.put("request", req);
+    const s1 = try stepRecordOf(a, try base.step(a, ra.value(), null));
+    try testing.expectEqual(@as(i64, 12), s1.tick);
+    try testing.expectEqual(@as(i64, 1764547200000), s1.at);
+    try testing.expectEqual(@as(u64, 80517), s1.fuel);
+    try testing.expectEqualSlices(u8, &link, s1.thread.cid());
+    try testing.expectEqualSlices(u8, &link, s1.parent.?.cid());
+    try testing.expectEqualStrings("app/x", s1.facts[0].name);
+    try testing.expect(!s1.ended and s1.client == null);
+    try testing.expectEqualStrings("the body", s1.arrival.request.body);
+    try testing.expectEqualSlices(u8, &key, &s1.arrival.request.sender.?.key);
+    // A due call's step, ending with its client's answer.
+    var da = cbor.MapBuilder.init(a);
+    try da.put("due", .null);
+    var cl = cbor.MapBuilder.init(a);
+    try cl.put("status", cbor.int(200));
+    const s2 = try stepRecordOf(a, try base.step(a, da.value(), cl.value()));
+    try testing.expect(s2.arrival == .due and s2.ended);
+    try testing.expectEqual(@as(i128, 200), Value.intOf(s2.client.?.get("status")).?);
+    // A woken step: the outcomes.
+    var v = cbor.MapBuilder.init(a);
+    try v.put("value", cbor.string("ok"));
+    var c = cbor.MapBuilder.init(a);
+    try c.put("outcomes", .{ .array = try a.dupe(Value, &.{v.value()}) });
+    var ca = cbor.MapBuilder.init(a);
+    try ca.put("continuation", c.value());
+    try testing.expectEqualStrings("ok", (try stepRecordOf(a, try base.step(a, ca.value(), null))).arrival.continuation[0].value.string);
+    // The chain's status record, and the image record.
+    var aa = cbor.MapBuilder.init(a);
+    try aa.put("answer", cbor.string("status"));
+    try testing.expectEqualStrings("status", (try stepRecordOf(a, try base.step(a, aa.value(), null))).arrival.answer.string);
+    var ia = cbor.MapBuilder.init(a);
+    try ia.put("image", cbor.string("image"));
+    try testing.expectEqualStrings("image", (try stepRecordOf(a, try base.step(a, ia.value(), null))).arrival.image.string);
+    // No arrival, or two: not a step.
+    try testing.expectError(error.Reported, stepRecordOf(a, try base.step(a, .{ .map = &.{} }, null)));
+    // An opening: its firing; a launch's value.
+    var f = cbor.MapBuilder.init(a);
+    try f.put("name", cbor.string("app/ev"));
+    try f.put("record", cbor.string("rec"));
+    var fo = cbor.MapBuilder.init(a);
+    try fo.put("firing", f.value());
+    var o = cbor.MapBuilder.init(a);
+    try o.put("kind", cbor.string("thread"));
+    try o.put("arrival", fo.value());
+    try testing.expectEqualStrings("rec", (try openingOf(a, o.value())).firing.?.record.string);
+    var lv = cbor.MapBuilder.init(a);
+    try lv.put("value", cbor.string("go"));
+    var lo = cbor.MapBuilder.init(a);
+    try lo.put("launched", lv.value());
+    var o2 = cbor.MapBuilder.init(a);
+    try o2.put("arrival", lo.value());
+    try testing.expectEqualStrings("go", (try openingOf(a, o2.value())).launched.?.string);
+    // The walk's queries.
+    const sq = try stepQuery(a, 12);
+    try testing.expectEqualStrings("kernel/step", Value.str(sq.get("name")).?);
+    try testing.expectEqual(@as(i128, 12), Value.intOf(sq.get("after").?.get("tick")).?);
+    try testing.expectEqual(@as(i128, -1), Value.intOf(sq.get("after").?.get("i")).?);
+    try testing.expectEqual(@as(i128, 1), Value.intOf(sq.get("limit")).?);
+    const tq = try threadQuery(a, s1.thread);
+    try testing.expect(std.mem.startsWith(u8, Value.str(tq.get("name")).?, "kernel/thread/bafyrei"));
+    try testing.expectEqual(@as(i128, 1), Value.intOf(tq.get("limit")).?);
 }
 
 test "P6 (runtime stage B, objects): requestOf and firingOf read `id`; absent is null (a read, a check); Id.fromCid takes a dag-cbor sha2-256 CIDv1 only; a row's id by Id.fromValue" {

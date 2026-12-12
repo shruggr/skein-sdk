@@ -134,7 +134,21 @@ Each function is handed a context. Every context has `a` (an allocator for the r
 - `sk.Outcome`: `.value = Value` or `.failed = {kind, message}`.
 - `sk.Submitted`: `.pass = {txid, version, status}` or `.refused = sk.Refuse`.
 - `sk.Id`, `sk.ThreadId`: a content's ID and a thread's ID.
-<!-- lib/thread.zig:54-153, 323-362 -->
+- `sk.StepRecord`: a step as an app reads it, the record of a `kernel/step` row (or of a
+  `kernel/thread/<T>` row at place 0), decoded by `sk.stepRecordOf(a, record)`: `{tick, parent: ?Id,
+  thread, at, fuel, arrival: sk.StepArrival, facts: []{name, id}, ended, client: ?Value}`. `at` is the
+  time of the call that made it (ms), `fuel` what its code used, `client` the answer a request
+  thread's ending step gave its client. `sk.StepArrival` is what it ran on, as its handler was handed
+  it: `request: sk.Request` (an admitting step's; `passed` empty), `firing: sk.Firing`, `answer`
+  (the chain's status record), `image`, `due`, or `continuation: []sk.Outcome`.
+- `sk.Opening`: a `kernel/thread/<T>` row's record at a place above 0 (the step that opened T, or
+  woke it), decoded by `sk.openingOf(a, record)`: `{firing, launched, record}`.
+- `sk.stepQuery(a, tick)` and `sk.threadQuery(a, thread)`: the `facts` queries of the step at a tick
+  (`{name: "kernel/step", after: {tick, i: -1}, limit: 1}`) and of a thread's first row (`{name:
+  "kernel/thread/<thread>", limit: 1}`). From any fact: its row's version's tick → `stepQuery` → the
+  step's `thread` → `threadQuery` → the admitting step, whose `arrival.request` is the request that
+  started it, its proven `sender` and its `body` (APPS.md §5).
+<!-- lib/thread.zig:54-153, 323-362; StepRecord, stepRecordOf, stepQuery, threadQuery -->
 
 ## Use it
 
