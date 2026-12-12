@@ -25,6 +25,10 @@ For apps:
   `launchAs`, `outcome`, and the request frames (`Request`, `encode`).
 - `brc100` (`lib/brc100.zig`): the BRC-100 wire frames of the key operations (8, 11 to 16) and their
   results. `signer` re-exports what an app needs.
+- `types` (`lib/types.zig`): writing a type module (below): `types.module(.{ .map, .hydrate })`.
+- `brc33` (`lib/brc33.zig`): the BRC-33 type, a messagebox send. The package builds it as the type
+  module `brc33` (`sdk.artifact("brc33")`, `brc33.wasm`) and names it by the module `brc33_name`
+  (`cid`, the binary CID; `text`, as a row names it).
 - `cid` (`src/cid.zig`): CIDs and the codecs skein uses (raw, dag-cbor, git-raw, bitcoin-block,
   bitcoin-tx).
 - `bsvz`: [bsvz](https://github.com/opldotdev/bsvz), for keys, signatures, hashes and transactions.
@@ -56,6 +60,7 @@ answer is a failure, whose message `error` hands over. The contexts below wrap a
 | `sign` | launch a signing thread for a BRC-100 request frame → its thread ID (only the app holding the service `signer`) |
 | `state` | state a fact `{event: <name>, …}` → the content's ID |
 | `stateId` | state, under a name, an ID this step was handed |
+| `stateTyped` | state a typed fact: bytes mapped by a type module (named by its binary CID) → the stored form's ID |
 | `call` | call another app's function `<app>.<fn>` in this step → its answer |
 | `callAs` | the same, under a name root granted |
 | `facts` | look facts up: `{name \| prefix, after?, limit?, latest?, source?: "chain"}` → rows |
@@ -111,7 +116,7 @@ Each function is handed a context. Every context has `a` (an allocator for the r
 - `now()` → the time in milliseconds, from the clock (the kernel's: the time of the call that runs
   the step, check or read, plus the fuel spent so far).
 
-- `sk.Step` (a class method): `launch`, `wait`, `done`, `random`, `state`, `stateId`, `facts`, `read`,
+- `sk.Step` (a class method): `launch`, `wait`, `done`, `random`, `state`, `stateId`, `stateTyped`, `facts`, `read`,
   `list`, `write`, `remove`, `call`, `callAs`, `submit`.
 - `sk.Call` (a called function): the same without `wait` and `done`, plus `sign` (the signer app only)
   and `as` (the name it was called under, or null).
@@ -131,6 +136,13 @@ Each function is handed a context. Every context has `a` (an allocator for the r
   bytes. `passed` is what each of the row's checks passed on, in order. On a row that names
   `kernel.beef`, `body` is the BEEF's exact bytes as sent (parse them with `chain.beef.parse`), and
   kernel.beef's entry in `passed` is the chain's pass.
+- A row that names a type (`type: "<CID text>"`) hands its type's OBJECT as the body, and `ids`, the
+  IDs the object resolved (in the type's order), which `stateId` takes. A function declares the body
+  it takes by its parameter: `sk.ArrivalOf(B)`, `sk.CheckInputOf(B)`, `sk.RequestOf(B)`, with `B`
+  `sk.Value` (the object as a value) or a struct the fields codec decodes it into; `sk.Arrival`,
+  `sk.CheckInput` and `sk.Request` are `B = []const u8`, the bytes of a row that names no type (a
+  function taking the bytes fails on an object, naming it). `s.contextAs(B)` and
+  `sk.stepRecordAs(B, a, record)` read a typed row's step the same way.
 - `sk.Passed`: `{txid, version, status}`; `sk.Passed.of(req.passed[i])` reads kernel.beef's entry
   (null: not a pass).
 - `sk.Firing`: `{name, record, passed, id, sender}`: a fact that started the thread (`on`, an event
@@ -161,6 +173,26 @@ Each function is handed a context. Every context has `a` (an allocator for the r
   step's `thread` → `threadQuery` → the admitting step, whose `arrival.request` is the request that
   started it, its proven `sender` and its `body` (APPS.md §5).
 <!-- lib/thread.zig:54-153, 323-362; StepRecord, stepRecordOf, stepQuery, threadQuery -->
+
+## Type modules
+
+A type is a wasm module named by its hash (the raw CID of its bytes). A row names it in `type` and a
+step names it in `stateTyped`; the kernel runs it like a check, with `input` its only skein import,
+and checks that what `map` answers hydrates back to the bytes it was handed:
+
+```zig
+pub fn main() u8 {
+    return types.module(.{ .map = map, .hydrate = hydrate });
+}
+// map:     fn (Allocator, body: []const u8, headers: []const sk.Header) anyerror!types.Mapped
+//          → .{ .stored = .{ .stored, .blocks } } or .{ .refuse = .{ .status, .code, .description } }
+// hydrate: fn (Allocator, stored: Value, blocks: []const types.Block) anyerror!types.Hydrated
+//          → .{ .bytes, .object, .ids }
+```
+
+Build it for `wasm32-wasi` in ReleaseSafe (its bytes are its name) and list it in the app's manifest
+under `types` (`bin/<name>.wasm`).
+<!-- lib/types.zig; build.zig typeModule, typeName -->
 
 ## Use it
 

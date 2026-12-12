@@ -2,7 +2,8 @@
 //! preview1 imports with f(…, out, cap) → n and `take` for a result that did not fit
 //! (kernel-zig/src/program.zig). A program reaches them through the context it is handed (runtime
 //! stage B, E10; thread.zig): `s.state(fact)` (→ its `sk.Id`), `s.stateId(name, id)`, `s.facts(query)`, `s.read(path)`, `s.list(dir)`,
-//! `s.write(path, bytes)`, `s.remove(path)`, `s.call("<app>.<fn>", arg)`, `c.sign(frame)`, `s.submit(beef)` — an error
+//! `s.write(path, bytes)`, `s.remove(path)`, `s.call("<app>.<fn>", arg)`, `c.sign(frame)`, `s.submit(beef)`,
+//! `s.stateTyped(name, type, bytes)` — an error
 //! whose message `lastError()` holds. Nothing here opens a block by its hash. Below the imports: the
 //! service requests (`srv`, `subscribe`), subscriptions (`on`), the record readers.
 //!
@@ -29,15 +30,22 @@ pub const Sender = thread.Sender;
 pub const Failure = thread.Failure;
 pub const Outcome = thread.Outcome;
 pub const Request = thread.Request;
+pub const RequestOf = thread.RequestOf;
 pub const Firing = thread.Firing;
 pub const Arrival = thread.Arrival;
+pub const ArrivalOf = thread.ArrivalOf;
 pub const Context = thread.Context;
+pub const ContextOf = thread.ContextOf;
 pub const contextOf = thread.contextOf;
+pub const contextOfBody = thread.contextOfBody;
 pub const StepRecord = thread.StepRecord;
+pub const StepRecordOf = thread.StepRecordOf;
 pub const StepFact = thread.StepFact;
 pub const StepArrival = thread.StepArrival;
+pub const StepArrivalOf = thread.StepArrivalOf;
 pub const Opening = thread.Opening;
 pub const stepRecordOf = thread.stepRecordOf;
+pub const stepRecordAs = thread.stepRecordAs;
 pub const openingOf = thread.openingOf;
 pub const stepQuery = thread.stepQuery;
 pub const threadQuery = thread.threadQuery;
@@ -46,6 +54,7 @@ pub const Step = thread.Step;
 pub const Class = thread.Class;
 pub const Check = thread.Check;
 pub const CheckInput = thread.CheckInput;
+pub const CheckInputOf = thread.CheckInputOf;
 pub const Refuse = thread.Refuse;
 pub const Verdict = thread.Verdict;
 pub const Submitted = thread.Submitted;
@@ -76,6 +85,9 @@ pub const raw = struct {
     pub extern "skein" fn state(rec: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     /// An ID handed into this step (see thread.zig `Step.stateId`) listed under a name → 0, or -1.
     pub extern "skein" fn stateId(name: [*]const u8, name_len: u32, id: [*]const u8, id_len: u32) i32;
+    /// A typed fact: `bytes` mapped by the type module `type` (its binary CID) and listed under
+    /// `name` → the stored form's ID (see thread.zig `Step.stateTyped`).
+    pub extern "skein" fn stateTyped(name: [*]const u8, name_len: u32, type: [*]const u8, type_len: u32, bytes: [*]const u8, bytes_len: u32, out: [*]u8, cap: u32) i32;
     /// A function of an installed app by `ref` ("<app>.<fn>" or "<app>.<role>.<fn>").
     pub extern "skein" fn call(ref: [*]const u8, ref_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     /// The same, a named call (call permissions): the kernel checks the name.

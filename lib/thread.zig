@@ -115,16 +115,30 @@ pub const Outcome = union(enum) { value: Value, failed: Failure };
 /// the admitting step, not a promise that it still holds (the header). On a `kernel.beef` row the
 /// body is the BEEF's exact bytes as sent (the kernel rebuilds them from the blocks it keeps), and
 /// kernel.beef's entry in `passed` is the chain's pass, {txid, version, status} (`Passed.of`).
-pub const Request = struct {
-    method: []const u8,
-    path: []const u8,
-    query: []const u8,
-    headers: []const Header,
-    body: []const u8,
-    sender: ?Sender,
-    passed: []const ?Value,
-    id: ?Id = null,
-};
+///
+/// `Body`: the body as the row hands it. A row that names no type hands the body's bytes
+/// (`Request`, `Body = []const u8`). A row that names a type (`type: "<CID text of its module>"`)
+/// hands the type's OBJECT — the body resolved, as the module's `hydrate` gives it — and `ids`, the
+/// IDs the object resolved (the type's order), which `stateId` takes: a function declares the body
+/// it takes by its parameter, `RequestOf(sk.Value)` (the object as a value) or `RequestOf(T)` (the
+/// object decoded as `T` by the fields codec). A row that names no type hands no `ids`.
+pub fn RequestOf(comptime B: type) type {
+    return struct {
+        pub const Body = B;
+        method: []const u8,
+        path: []const u8,
+        query: []const u8,
+        headers: []const Header,
+        body: B,
+        sender: ?Sender,
+        passed: []const ?Value,
+        id: ?Id = null,
+        ids: []const Id = &.{},
+    };
+}
+
+/// The request of a row that names no type: the body's bytes.
+pub const Request = RequestOf([]const u8);
 
 /// A fact delivered to an event row's handler or an `on` class: the name it came under, its record
 /// (the fact's content), what the row's checks passed on (empty for an `on`), and the content's ID
@@ -136,29 +150,42 @@ pub const Request = struct {
 /// content).
 pub const Firing = struct { name: []const u8, record: Value, passed: []const ?Value = &.{}, id: ?Id = null, sender: ?Sender = null };
 
-/// What a step runs on: exactly one.
-pub const Arrival = struct {
-    kind: union(enum) {
-        request: Request,
-        firing: Firing,
-        launched: struct { value: Value },
-        continuation: struct { outcomes: []const Outcome },
-    },
-};
+/// What a step runs on: exactly one. `Body`: its request's body (RequestOf); a method declares it
+/// by its parameter (`sk.ArrivalOf(sk.Value)` on a typed row), `sk.Arrival` for the bytes.
+pub fn ArrivalOf(comptime B: type) type {
+    return struct {
+        pub const Body = B;
+        kind: union(enum) {
+            request: RequestOf(B),
+            firing: Firing,
+            launched: struct { value: Value },
+            continuation: struct { outcomes: []const Outcome },
+        },
+    };
+}
+
+/// The arrival of a row that names no type.
+pub const Arrival = ArrivalOf([]const u8);
 
 /// What `context()` answers (plan-ka-step-context). In a step's own method: `thread` (its thread's
 /// ID), `class`, `method`, `arrival` and `fields` (as the method was handed them: `fields` null on a
 /// thread's first step) and `self` (the instance's handle and identity key). In a called function
 /// made from a step: `thread` and `self`. In a check, a read and their calls: `self` only (no step
-/// runs: no thread). No time: `now()` reads the clock.
-pub const Context = struct {
-    thread: ?ThreadId = null,
-    class: ?[]const u8 = null,
-    method: ?[]const u8 = null,
-    arrival: ?Arrival = null,
-    fields: ?[]const u8 = null,
-    self: Self,
-};
+/// runs: no thread). No time: `now()` reads the clock. `Body`: the arrival's request body, as
+/// ArrivalOf (`Step.contextAs`).
+pub fn ContextOf(comptime B: type) type {
+    return struct {
+        thread: ?ThreadId = null,
+        class: ?[]const u8 = null,
+        method: ?[]const u8 = null,
+        arrival: ?ArrivalOf(B) = null,
+        fields: ?[]const u8 = null,
+        self: Self,
+    };
+}
+
+/// The context of a row that names no type.
+pub const Context = ContextOf([]const u8);
 
 /// How a step ends: done with a value, or waiting on threads, `method` running when all are in.
 pub const Next = union(enum) {
@@ -179,6 +206,11 @@ pub const Step = struct {
     /// instance's self.
     pub fn context(s: *Step) !Context {
         return kernel.context(s.a);
+    }
+
+    /// The same, its arrival's request body taken as `B` (a typed row's step: RequestOf).
+    pub fn contextAs(s: *Step, comptime B: type) !ContextOf(B) {
+        return contextOfBody(B, s.a, try sk.result(s.a, sk.raw.context, .{}));
     }
 
     /// The time in milliseconds: the instance's clock (the step's call's time, plus its fuel so far).
@@ -223,6 +255,16 @@ pub const Step = struct {
     pub fn stateId(s: *Step, name: []const u8, id: Id) !void {
         _ = s;
         return kernel.stateId(name, id);
+    }
+
+    /// State a TYPED fact: `bytes` mapped into the store by the type module `type_cid` (the binary
+    /// CID of its module, as a row names it: a type's generated `cid`), under `name` (this app's
+    /// own). The kernel runs the module's `map` on the bytes, checks that its `hydrate` gives them
+    /// back, stores the blocks and lists the mapped form under `name`; a read of the fact hands the
+    /// type's object. The stored form's ID comes back; the IDs the object resolved are handed to
+    /// this step. A type's refusal, or bytes that do not come back, fail the import.
+    pub fn stateTyped(s: *Step, name: []const u8, type_cid: []const u8, bytes: []const u8) !Id {
+        return kernel.stateTyped(s.a, name, type_cid, bytes);
     }
 
     /// Look facts up (`kernel.facts`): {name | prefix, after?: version, limit?, latest?} → the rows
@@ -303,13 +345,15 @@ pub fn Class(comptime F: type, comptime methods: anytype) type {
             return false;
         }
 
-        /// Run `method` over the fields (`bytes`, null on the first step) and `arrival`: the step's
-        /// output {fields, next}.
-        pub fn run(a: Allocator, method: []const u8, bytes: ?[]const u8, arrival: Arrival, s: *Step) !Value {
+        /// Run `method` over the fields (`bytes`, null on the first step) and `arrival` (as handed:
+        /// decoded with the body the method declares, ArrivalOf): the step's output {fields, next}.
+        pub fn run(a: Allocator, method: []const u8, bytes: ?[]const u8, arrival: Value, s: *Step) !Value {
             var f: F = std.mem.zeroes(F);
             if (bytes) |b| f = fields.decode(F, a, b) catch |e| return if (e == error.OutOfMemory) e else sk.report("the thread's fields do not decode as the class's");
             inline for (names) |m| if (eql(u8, m.name, method)) {
-                const next = try @field(methods, m.name)(&f, arrival, s);
+                const A = @typeInfo(@TypeOf(@field(methods, m.name))).@"fn".params[1].type.?;
+                const arr = try arrivalAs(A.Body, a, arrival);
+                const next = try @field(methods, m.name)(&f, arr, s);
                 if (next == .wait and !has(next.wait.method)) return sk.report(try std.fmt.allocPrint(a, "wait: the class has no method {s}", .{next.wait.method}));
                 return output(a, try fields.encode(a, f), next);
             };
@@ -357,17 +401,34 @@ pub const Check = struct {
 };
 
 /// What a check is handed: a request row's request (no `passed`: checks run before the handler), or
-/// an event row's firing.
-pub const CheckInput = struct {
-    method: []const u8 = "",
-    path: []const u8 = "",
-    query: []const u8 = "",
-    headers: []const Header = &.{},
-    body: []const u8 = "",
-    sender: ?Sender = null,
-    row: Value,
-    firing: ?Firing = null,
-};
+/// an event row's firing. `Body`: the request's body as the row hands it (RequestOf); a check
+/// declares it by its parameter, `sk.CheckInputOf(sk.Value)` on a typed row (with `ids`),
+/// `sk.CheckInput` for the bytes.
+pub fn CheckInputOf(comptime B: type) type {
+    return struct {
+        pub const Body = B;
+        method: []const u8 = "",
+        path: []const u8 = "",
+        query: []const u8 = "",
+        headers: []const Header = &.{},
+        body: B = emptyBody(B),
+        ids: []const Id = &.{},
+        sender: ?Sender = null,
+        row: Value,
+        firing: ?Firing = null,
+    };
+}
+
+/// The check input of a row that names no type.
+pub const CheckInput = CheckInputOf([]const u8);
+
+/// A body when none is handed (an event row's check): "" for the bytes, null for a value, else
+/// zeroed.
+fn emptyBody(comptime B: type) B {
+    if (B == []const u8) return "";
+    if (B == Value) return .null;
+    return std.mem.zeroes(B);
+}
 
 pub const Refuse = struct { status: u16, code: ?[]const u8 = null, reason: []const u8 };
 /// A BEEF the chain passed (`submit`, and a `kernel.beef` row's entry in `Request.passed`): its
@@ -469,6 +530,10 @@ pub const Call = struct {
         _ = c;
         return kernel.stateId(name, id);
     }
+    /// As `Step.stateTyped`.
+    pub fn stateTyped(c: *Call, name: []const u8, type_cid: []const u8, bytes: []const u8) !Id {
+        return kernel.stateTyped(c.a, name, type_cid, bytes);
+    }
     /// As `Step.facts`.
     pub fn facts(c: *Call, query: Value) !Value {
         return kernel.facts(c.a, query);
@@ -542,6 +607,11 @@ const kernel = struct {
 
     fn stateId(name: []const u8, id: Id) !void {
         if (sk.raw.stateId(name.ptr, n32(name.len), &id.bytes, n32(id.bytes.len)) < 0) return sk.failed();
+    }
+
+    fn stateTyped(a: Allocator, name: []const u8, type_cid: []const u8, bytes: []const u8) !Id {
+        const c = try sk.result(a, sk.raw.stateTyped, .{ name.ptr, n32(name.len), type_cid.ptr, n32(type_cid.len), bytes.ptr, n32(bytes.len) });
+        return Id.fromCid(c) orelse sk.report("stateTyped: the kernel answered no id");
     }
 
     fn facts(a: Allocator, query: Value) !Value {
@@ -632,7 +702,7 @@ pub fn dispatch(comptime spec: anytype, a: Allocator, in: Value) !Value {
         const class = Value.str(in.get("class")) orelse return sk.report("the step names no class");
         const method = Value.str(in.get("method")) orelse return sk.report("the step names no method");
         const bytes: ?[]const u8 = if (in.get("fields")) |x| (Value.bytesOf(x) orelse return sk.report("the step's fields are not bytes")) else null;
-        const arrival = try arrivalOf(a, in.get("arrival") orelse return sk.report("the step names no arrival"));
+        const arrival = in.get("arrival") orelse return sk.report("the step names no arrival");
         var s: Step = .{ .a = a };
         if (@hasField(@TypeOf(spec), "classes")) {
             inline for (@typeInfo(@TypeOf(spec.classes)).@"struct".fields) |c| if (eql(u8, c.name, class))
@@ -645,7 +715,8 @@ pub fn dispatch(comptime spec: anytype, a: Allocator, in: Value) !Value {
     if (flag(in, "check") and @hasField(@TypeOf(spec), "checks")) {
         inline for (@typeInfo(@TypeOf(spec.checks)).@"struct".fields) |f| if (eql(u8, f.name, func)) {
             var c: Check = .{ .a = a };
-            return verdictValue(a, try @field(spec.checks, f.name)(&c, try checkInputOf(a, try argOf(a, in))));
+            const I = @typeInfo(@TypeOf(@field(spec.checks, f.name))).@"fn".params[1].type.?;
+            return verdictValue(a, try @field(spec.checks, f.name)(&c, try checkInputAs(I.Body, a, try argOf(a, in))));
         };
     }
     if (flag(in, "read") and @hasField(@TypeOf(spec), "reads")) {
@@ -729,6 +800,11 @@ fn selfOf(a: Allocator, in: Value) !Self {
 /// `context()`'s answer (dag-cbor) as a Context: {thread?, class?, method?, arrival?, fields?,
 /// self}.
 pub fn contextOf(a: Allocator, bytes: []const u8) !Context {
+    return contextOfBody([]const u8, a, bytes);
+}
+
+/// The same, the arrival's request body taken as `B` (ContextOf).
+pub fn contextOfBody(comptime B: type, a: Allocator, bytes: []const u8) !ContextOf(B) {
     const v = cbor.decode(a, bytes) catch return sk.report("context: the answer is not dag-cbor");
     if (v != .map) return sk.report("context: the answer is not a map");
     const thread: ?ThreadId = if (v.get("thread")) |t| (ThreadId.fromCid(Value.cidOf(t) orelse return bad("context")) orelse return bad("context")) else null;
@@ -737,7 +813,7 @@ pub fn contextOf(a: Allocator, bytes: []const u8) !Context {
         .thread = thread,
         .class = Value.str(v.get("class")),
         .method = Value.str(v.get("method")),
-        .arrival = if (v.get("arrival")) |x| try arrivalOf(a, x) else null,
+        .arrival = if (v.get("arrival")) |x| try arrivalAs(B, a, x) else null,
         .fields = fields_bytes,
         .self = try selfOf(a, v),
     };
@@ -780,8 +856,27 @@ fn bodyOf(v: ?Value) error{Reported}![]const u8 {
     return switch (x) {
         .null => "",
         .bytes => |b| b,
-        inline else => |_, tag| sk.report("the input's request body is " ++ @tagName(tag) ++ ", not bytes (the SDK takes a request's body as bytes only)"),
+        inline else => |_, tag| sk.report("the input's request body is " ++ @tagName(tag) ++ ", not bytes (a function taking the body as bytes takes a row that names no type)"),
     };
+}
+
+/// A request's body as `B` (RequestOf): the bytes strictly (bodyOf); a value as handed (absent:
+/// null); else the value decoded by the fields codec, failing the run naming the type.
+fn bodyAs(comptime B: type, a: Allocator, v: ?Value) !B {
+    if (B == []const u8) return bodyOf(v);
+    if (B == Value) return v orelse .null;
+    return fields.fromValue(B, a, v orelse .null) catch |e| if (e == error.OutOfMemory) e else sk.report("the input's request body does not decode as " ++ @typeName(B));
+}
+
+/// The IDs a typed row's type handed with its object: absent is none; each a dag-cbor sha2-256
+/// link, else the run fails naming it.
+fn idsOf(a: Allocator, v: ?Value) ![]const Id {
+    const x = v orelse return &.{};
+    if (x == .null) return &.{};
+    if (x != .array) return bad("ids");
+    const out = try a.alloc(Id, x.array.len);
+    for (x.array, out) |c, *o| o.* = Id.fromValue(c) orelse return bad("ids");
+    return out;
 }
 
 fn passedOf(a: Allocator, v: ?Value) ![]const ?Value {
@@ -794,18 +889,24 @@ fn passedOf(a: Allocator, v: ?Value) ![]const ?Value {
 }
 
 /// A request as the kernel hands it on (an arrival's, a read's): {method, path, query, headers,
-/// body, sender?, passed, id?}.
+/// body, ids?, sender?, passed, id?}.
 fn requestOf(a: Allocator, v: Value) !Request {
+    return requestAs([]const u8, a, v);
+}
+
+/// The same, its body taken as `B` (RequestOf).
+fn requestAs(comptime B: type, a: Allocator, v: Value) !RequestOf(B) {
     if (v != .map) return bad("request");
     return .{
         .method = try text(v, "method"),
         .path = try text(v, "path"),
         .query = try text(v, "query"),
         .headers = try headersOf(a, v.get("headers")),
-        .body = try bodyOf(v.get("body")),
+        .body = try bodyAs(B, a, v.get("body")),
         .sender = try senderOf(v.get("sender")),
         .passed = try passedOf(a, v.get("passed")),
         .id = try idOf(v.get("id"), "request id"),
+        .ids = try idsOf(a, v.get("ids")),
     };
 }
 
@@ -822,8 +923,13 @@ fn idOf(v: ?Value, comptime what: []const u8) !?Id {
 
 /// An arrival: {request | firing | launched | continuation}.
 pub fn arrivalOf(a: Allocator, v: Value) !Arrival {
+    return arrivalAs([]const u8, a, v);
+}
+
+/// The same, its request's body taken as `B` (ArrivalOf).
+pub fn arrivalAs(comptime B: type, a: Allocator, v: Value) !ArrivalOf(B) {
     if (v != .map) return bad("arrival");
-    if (v.get("request")) |r| return .{ .kind = .{ .request = try requestOf(a, r) } };
+    if (v.get("request")) |r| return .{ .kind = .{ .request = try requestAs(B, a, r) } };
     if (v.get("firing")) |f| return .{ .kind = .{ .firing = try firingOf(a, f) } };
     if (v.get("launched")) |l| return .{ .kind = .{ .launched = .{ .value = l.get("value") orelse .null } } };
     if (v.get("continuation")) |c| return .{ .kind = .{ .continuation = .{ .outcomes = try outcomesOf(a, c) } } };
@@ -853,22 +959,28 @@ fn outcomesOf(a: Allocator, c: Value) ![]const Outcome {
 /// tick (`facts {name: "kernel/step", after: {tick, i: -1}, limit: 1}`; `stepQuery`) → its
 /// `thread` → that thread's first row (`facts {name: "kernel/thread/<thread>", limit: 1}`;
 /// `threadQuery`): a request thread's admitting step, its arrival the request — its proven sender
-/// and its body.
-pub const StepRecord = struct {
+/// and its body. `Body`: its request's body, as RequestOf (a typed row's step hands the type's
+/// object: `stepRecordAs`).
+pub fn StepRecordOf(comptime B: type) type {
+    return struct {
     tick: i64,
     /// The step before it (null: the instance's first).
     parent: ?Id,
     thread: ThreadId,
     at: i64,
     fuel: u64,
-    arrival: StepArrival,
+    arrival: StepArrivalOf(B),
     /// What it stated, in place order (place = index + 1).
     facts: []const StepFact,
     ended: bool,
     /// The answer a request thread's ending step gave its client ({status, type?, headers?, body,
     /// signature?}); null for any other step.
     client: ?Value,
-};
+    };
+}
+
+/// A step of a row that names no type (its request's body the bytes).
+pub const StepRecord = StepRecordOf([]const u8);
 
 /// One statement of a step: the fact's name and its content's ID.
 pub const StepFact = struct { name: []const u8, id: Id };
@@ -877,14 +989,19 @@ pub const StepFact = struct { name: []const u8, id: Id };
 /// the door's verdicts are the kernel's own), a delivery (an admitting step's), the chain's status
 /// record (`answer`), the image record (the instance's first step), a due call's "continue now"
 /// (`due`), or the outcomes of the threads a woken step waited for (`continuation`).
-pub const StepArrival = union(enum) {
-    request: Request,
-    firing: Firing,
-    answer: Value,
-    image: Value,
-    due,
-    continuation: []const Outcome,
-};
+pub fn StepArrivalOf(comptime B: type) type {
+    return union(enum) {
+        request: RequestOf(B),
+        firing: Firing,
+        answer: Value,
+        image: Value,
+        due,
+        continuation: []const Outcome,
+    };
+}
+
+/// A step's arrival of a row that names no type.
+pub const StepArrival = StepArrivalOf([]const u8);
 
 /// A thread's opening as an app reads it: the `record` of a `kernel/thread/<T>` row at a place > 0
 /// (a step that opened T, or woke it). `firing`: the fact that set T going, as T's first step is
@@ -893,6 +1010,11 @@ pub const Opening = struct { firing: ?Firing = null, launched: ?Value = null, re
 
 /// A `kernel/step` row's record (or a `kernel/thread/<T>` row's at place 0) as a StepRecord.
 pub fn stepRecordOf(a: Allocator, v: Value) !StepRecord {
+    return stepRecordAs([]const u8, a, v);
+}
+
+/// The same, its request's body taken as `B` (a step of a typed row: StepRecordOf).
+pub fn stepRecordAs(comptime B: type, a: Allocator, v: Value) !StepRecordOf(B) {
     if (v != .map) return bad("step");
     const int = struct {
         fn of(x: ?Value) !i64 {
@@ -902,8 +1024,8 @@ pub fn stepRecordOf(a: Allocator, v: Value) !StepRecord {
     const arr = v.get("arrival") orelse return bad("step");
     if (arr != .map or arr.map.len != 1) return bad("step arrival");
     const k = arr.map[0];
-    const arrival: StepArrival = if (eql(u8, k.key, "request"))
-        .{ .request = try requestOf(a, k.value) }
+    const arrival: StepArrivalOf(B) = if (eql(u8, k.key, "request"))
+        .{ .request = try requestAs(B, a, k.value) }
     else if (eql(u8, k.key, "firing"))
         .{ .firing = try firingOf(a, k.value) }
     else if (eql(u8, k.key, "answer"))
@@ -972,6 +1094,11 @@ pub fn threadQuery(a: Allocator, t: ThreadId) !Value {
 /// row's {row, firing: {name, record}}, a delivery's {row, firing: {name, record, sender}} (its
 /// sender also the input's).
 fn checkInputOf(a: Allocator, v: Value) !CheckInput {
+    return checkInputAs([]const u8, a, v);
+}
+
+/// The same, a request's body taken as `B` (CheckInputOf), with the `ids` a typed row hands.
+fn checkInputAs(comptime B: type, a: Allocator, v: Value) !CheckInputOf(B) {
     if (v != .map) return bad("check argument");
     const row = v.get("row") orelse Value.null;
     if (v.get("firing")) |f| {
@@ -983,7 +1110,8 @@ fn checkInputOf(a: Allocator, v: Value) !CheckInput {
         .path = try text(v, "path"),
         .query = try text(v, "query"),
         .headers = try headersOf(a, v.get("headers")),
-        .body = try bodyOf(v.get("body")),
+        .body = try bodyAs(B, a, v.get("body")),
+        .ids = try idsOf(a, v.get("ids")),
         .sender = try senderOf(v.get("sender")),
         .row = row,
     };
@@ -1041,9 +1169,29 @@ fn callIt(c: *Call, arg: Value) anyerror!Value {
     return m.value();
 }
 
+/// A typed row's method: the object as a value, the ids beside it.
+fn tStart(f: *Counter, arr: ArrivalOf(Value), s: *Step) anyerror!Next {
+    const r = arr.kind.request;
+    f.n = @intCast(r.ids.len);
+    f.note = Value.str(r.body.get("note")) orelse "";
+    return s.done(@as(u32, 0));
+}
+
+/// A typed row's method taking the object decoded as a struct.
+const Note = struct { n: u32 };
+fn tDecoded(f: *Counter, arr: ArrivalOf(Note), s: *Step) anyerror!Next {
+    f.n = arr.kind.request.body.n;
+    return s.done(@as(u32, 0));
+}
+
+fn tCheck(c: *Check, in: CheckInputOf(Value)) anyerror!Verdict {
+    _ = c;
+    return .{ .pass = cbor.int(@as(i64, @intCast(in.ids.len))) };
+}
+
 const Spec = .{
-    .classes = .{ .counter = Class(Counter, .{ .start = cStart, .next = cNext }), .bad = Class(Counter, .{ .start = cBad }) },
-    .checks = .{ .passa = passA },
+    .classes = .{ .counter = Class(Counter, .{ .start = cStart, .next = cNext }), .bad = Class(Counter, .{ .start = cBad }), .typed = Class(Counter, .{ .start = tStart, .decoded = tDecoded }) },
+    .checks = .{ .passa = passA, .typed = tCheck },
     .reads = .{ .readit = readIt },
     .calls = .{ .callit = callIt },
 };
@@ -1196,13 +1344,57 @@ test "D16: a request's body decodes strictly — absent or null is empty, bytes 
     var env = cbor.MapBuilder.init(a);
     try env.put("form", cbor.string("beef"));
     try testing.expectError(error.Reported, arrivalOf(a, try withBody(a, env.value())));
-    try testing.expectEqualStrings("the input's request body is map, not bytes (the SDK takes a request's body as bytes only)", sk.errorText(error.Reported));
+    try testing.expectEqualStrings("the input's request body is map, not bytes (a function taking the body as bytes takes a row that names no type)", sk.errorText(error.Reported));
     try testing.expectError(error.Reported, arrivalOf(a, try withBody(a, cbor.string("text"))));
-    try testing.expectEqualStrings("the input's request body is string, not bytes (the SDK takes a request's body as bytes only)", sk.errorText(error.Reported));
+    try testing.expectEqualStrings("the input's request body is string, not bytes (a function taking the body as bytes takes a row that names no type)", sk.errorText(error.Reported));
     // A check's argument and a read's request.
     const req = (try withBody(a, env.value())).get("request").?;
     try testing.expectError(error.Reported, checkInputOf(a, req));
     try testing.expectError(error.Reported, requestOf(a, req));
+}
+
+test "request types by hash: a typed row's object and ids — a method and a check declare the body they take (RequestOf(Value), a struct by the fields codec); an untyped method keeps the bytes and refuses an object" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var obj = cbor.MapBuilder.init(a);
+    try obj.put("note", cbor.string("typed"));
+    try obj.put("n", cbor.int(5));
+    const t1 = try tid(a, "one");
+    const ids = [_]Value{ cbor.cidv(t1.cid()), cbor.cidv((try tid(a, "two")).cid()) };
+    const arr = try withBody(a, obj.value());
+    var q = cbor.MapBuilder.init(a);
+    for (arr.get("request").?.map) |e| try q.put(e.key, e.value);
+    try q.put("ids", .{ .array = &ids });
+    var m = cbor.MapBuilder.init(a);
+    try m.put("request", q.value());
+    const typed = m.value();
+    const r = (try arrivalAs(Value, a, typed)).kind.request;
+    try testing.expectEqualStrings("typed", Value.str(r.body.get("note")).?);
+    try testing.expectEqual(@as(usize, 2), r.ids.len);
+    try testing.expectEqualSlices(u8, t1.cid(), r.ids[0].cid());
+    // Through the program: the method's parameter picks the body.
+    const out = try dispatch(Spec, a, try stepInput(a, "typed", "start", null, typed));
+    const f = try fields.decode(Counter, a, Value.bytesOf(out.get("fields")).?);
+    try testing.expect(f.n == 2 and eql(u8, f.note, "typed"));
+    const out2 = try dispatch(Spec, a, try stepInput(a, "typed", "decoded", null, typed));
+    try testing.expectEqual(@as(u32, 5), (try fields.decode(Counter, a, Value.bytesOf(out2.get("fields")).?)).n);
+    // An untyped method handed an object fails the run, naming it.
+    try testing.expectError(error.Reported, dispatch(Spec, a, try stepInput(a, "counter", "start", null, typed)));
+    // A typed check: its input's body and ids.
+    var ci = cbor.MapBuilder.init(a);
+    for (q.value().map) |e| if (!eql(u8, e.key, "passed")) try ci.put(e.key, e.value);
+    var call = cbor.MapBuilder.init(a);
+    try call.put("kind", cbor.string("call"));
+    try call.put("fn", cbor.string("typed"));
+    try call.put("check", .{ .bool = true });
+    try call.put("arg", .{ .bytes = try cbor.encode(a, ci.value()) });
+    try testing.expectEqual(@as(i128, 2), Value.intOf((try dispatch(Spec, a, call.value())).get("pass")).?);
+    // A bad id fails.
+    var bq = cbor.MapBuilder.init(a);
+    for (q.value().map) |e| if (!eql(u8, e.key, "ids")) try bq.put(e.key, e.value);
+    try bq.put("ids", .{ .array = try a.dupe(Value, &.{cbor.string("x")}) });
+    try testing.expectError(error.Reported, requestAs(Value, a, bq.value()));
 }
 
 test "a kernel.beef row's request: the body is the BEEF's bytes, kernel.beef's `passed` entry the chain's pass (Passed.of); an app check's value beside it as it is" {

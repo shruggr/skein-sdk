@@ -25,6 +25,12 @@
 //              brc100)
 //   brc100     the BRC-100 wire: request and result frames, the frame of each lib/brc100.zig
 //              key operation bsvz's ProtoWallet asks for (imports bsvz)
+//   types      a type module's entry and wire (request types by hash):         lib/types.zig
+//              map and hydrate (imports cbor, sk)
+//   brc33      the BRC-33 type: a messagebox send's body taken out as a block  lib/brc33.zig
+//              of its own, the rest kept around it (imports cbor, sk, dagjson,
+//              types); built as the type module `brc33` (artifact: brc33.wasm,
+//              always ReleaseSafe) named by `brc33_name` (`cid`, `text`)
 //   app        an app's installed manifest, `<app>/app/etc/app.json` by path  lib/app.zig
 //              (imports cbor, sk, dagjson)
 //   chain      the chain library and the chain module: headers and the       chain/src/lib.zig
@@ -68,8 +74,17 @@ pub fn build(b: *std.Build) void {
     const signer = b.addModule("signer", .{ .root_source_file = b.path("lib/signer.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "brc100", .module = brc100 } } });
     const app = b.addModule("app", .{ .root_source_file = b.path("lib/app.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "dagjson", .module = dagjson } } });
 
+    const types = b.addModule("types", .{ .root_source_file = b.path("lib/types.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk } } });
+    const brc33 = b.addModule("brc33", .{ .root_source_file = b.path("lib/brc33.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "dagjson", .module = dagjson }, .{ .name = "types", .module = types } } });
+
+    // The BRC-33 type module and its name (types/brc33/main.zig, types/name.zig).
+    const brc33_wasm = typeModule(b, "brc33", "types/brc33/main.zig");
+    b.installArtifact(brc33_wasm);
+    b.step("brc33", "the BRC-33 type module: zig-out/bin/brc33.wasm").dependOn(&b.addInstallArtifact(brc33_wasm, .{}).step);
+    _ = b.addModule("brc33_name", .{ .root_source_file = typeName(b, brc33_wasm) });
+
     const test_step = b.step("test", "every module's tests and the wallet's vector corpus, natively");
-    for ([_]*std.Build.Module{ c.cid, c.cbor, c.mst, sk, dagjson, message, inscription, files, app, brc100, signer }) |m| {
+    for ([_]*std.Build.Module{ c.cid, c.cbor, c.mst, sk, dagjson, message, inscription, files, app, brc100, signer, types, brc33 }) |m| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
 
@@ -99,6 +114,41 @@ pub fn build(b: *std.Build) void {
     run_mst.addFileArg(b.path("wallet/scripts/run-wasi.mjs"));
     run_mst.addArtifactArg(b.addTest(.{ .root_module = wmst }));
     test_wasm.dependOn(&run_mst.step);
+}
+
+/// A type module (lib/types.zig) built from `root` for wasm32-wasi. ALWAYS ReleaseSafe, whatever the
+/// build's mode: its bytes are its name (the raw CID a row's `type` names), so every build of one
+/// source names the same type. (The bytes also follow the Zig version: mise pins it.)
+fn typeModule(b: *std.Build, name: []const u8, root: []const u8) *std.Build.Step.Compile {
+    const wasi = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
+    const w = codecs(b, wasi, .ReleaseSafe);
+    const sk = b.createModule(.{ .root_source_file = b.path("lib/sk.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{.{ .name = "cbor", .module = w.cbor }} });
+    const dagjson = b.createModule(.{ .root_source_file = b.path("lib/dagjson.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{.{ .name = "cbor", .module = w.cbor }} });
+    const types = b.createModule(.{ .root_source_file = b.path("lib/types.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk } } });
+    const brc33 = b.createModule(.{ .root_source_file = b.path("lib/brc33.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "dagjson", .module = dagjson }, .{ .name = "types", .module = types } } });
+    return b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
+        .root_source_file = b.path(root),
+        .target = wasi,
+        .optimize = .ReleaseSafe,
+        .single_threaded = true,
+        .strip = true,
+        .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "brc33", .module = brc33 } },
+    }) });
+}
+
+/// A type module's name (types/name.zig, run on the build machine): a generated Zig file with
+/// `pub const cid` (binary) and `pub const text`.
+fn typeName(b: *std.Build, module: *std.Build.Step.Compile) std.Build.LazyPath {
+    const host = codecs(b, b.graph.host, .Debug);
+    const tool = b.addExecutable(.{ .name = "type_name", .root_module = b.createModule(.{
+        .root_source_file = b.path("types/name.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "cid", .module = host.cid }},
+    }) });
+    const run = b.addRunArtifact(tool);
+    run.addFileArg(module.getEmittedBin());
+    return run.addOutputFileArg("type_name.zig");
 }
 
 const Codecs = struct { cid: *std.Build.Module, cbor: *std.Build.Module, mst: *std.Build.Module };
