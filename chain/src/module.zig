@@ -468,13 +468,8 @@ fn putProof(v: *View, txid: [32]u8, mp: MerklePath) !void {
     for (cov) |c| has = has or std.mem.eql(u8, &c.txid, &txid);
     if (!has) return error.BadProof;
     for (rev.nodes) |n| try v.putBlock(try v.a.dupe(u8, &merkle.nodeCid(n.hash)), try v.a.dupe(u8, &n.bytes));
-    const root_link: Value = .{ .cid = try v.a.dupe(u8, &merkle.nodeCid(rev.root)) };
     for (cov) |c| {
-        _ = try v.emit(try facts.proofName(v.a, rev.root, c.txid), try v.a.dupe(Entry, &.{
-            .{ .key = "offset", .value = .{ .uint = c.offset } },
-            .{ .key = "depth", .value = .{ .uint = mp.path.len } },
-            .{ .key = "root", .value = root_link },
-        }));
+        _ = try v.emit(try facts.proofName(v.a, rev.root, c.txid), try proofFields(v.a, c.offset, mp.path.len, rev.root));
         _ = try v.emit(try facts.provenName(v.a, c.txid, rev.root), try v.a.dupe(Entry, &.{
             .{ .key = "height", .value = .{ .uint = mp.block_height } },
         }));
@@ -514,7 +509,22 @@ pub const HeadersOut = union(enum) {
     err: Failure,
 };
 
-fn headerFields(a: Allocator, height: u32, hash: [32]u8, root: [32]u8) ![]const Entry {
+/// A proof fact's fields (`chain/proof/<root>/<txid>`, facts.zig): the leaf's offset, the tree's
+/// depth (the BUMP's levels), the root node's link. Public so a reader rebuilds the very record the
+/// chain keeps (`facts.record` over these): the kernel's check of a status's proof links
+/// (plan-ka-beef-boundary S3).
+pub fn proofFields(a: Allocator, offset: u64, depth: u64, root: [32]u8) ![]const Entry {
+    return a.dupe(Entry, &.{
+        .{ .key = "offset", .value = .{ .uint = offset } },
+        .{ .key = "depth", .value = .{ .uint = depth } },
+        .{ .key = "root", .value = .{ .cid = try a.dupe(u8, &merkle.nodeCid(root)) } },
+    });
+}
+
+/// A header fact's fields (`chain/header/<height>`, facts.zig): its height, hash (hex, display
+/// order), the header's `bitcoin-block` link and the root node's. Public for the same reader as
+/// proofFields.
+pub fn headerFields(a: Allocator, height: u32, hash: [32]u8, root: [32]u8) ![]const Entry {
     return a.dupe(Entry, &.{
         .{ .key = "height", .value = .{ .uint = height } },
         .{ .key = "hash", .value = .{ .text = try a.dupe(u8, &hdr.toHex(hash)) } },
