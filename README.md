@@ -23,12 +23,9 @@ programs build against it too, so each file has one copy, here. Version
 | `inscription` | `lib/inscription.zig` | script ops read as go-sdk's `script.ReadOp` reads them (`readPush`, `readOp`: `OP_RETURN` is an ordinary op, unlike bsvz's iterator) and the 1Sat `ord` envelope (`envelope` → `Inscription`) as 1sat-stack finds it; std only; moved from skein-1color |
 | `chain` | `chain/src/lib.zig` | the chain library and the chain module (over bsvz; skein-next plan-chain-module.md): headers and the networks' rules (pow limit, the DAA from mainnet's 504,032: `daa`, script-rule heights), BEEF (V1, V2, Atomic, Outpoint, Subject — BRC-233; one parser), the BEEF envelope and pointer record with each BUMP inline (`record.wireOf`: the exact bytes back), SPV with the per-input flag word, merkle paths as IPLD nodes, the chain's fact names and records (`facts`), the read interface and its rules (`read`: statuses, spenders, proofs, `beefOf`), and `module`, run by the host as its own wasm (the kernel asks it through the host function `chain.check`): headers, the follow-on, proofs, a BEEF's check and recording in one call (`checkBeef`, under the kernel's `kernel.beef`), the rejection (the kernel operation `kernel.reject`, the chain instance's), and a followed transaction's status with its proof (`statusOf`) — each returns the writes, reliances and blocks for the host to commit as one conditioned write |
 | `wallet` | `wallet/src/lib.zig` | the wallet library over `chain` (re-exported under the same names): BRC-29 and the BRC-100 wire frames |
-| `skein_wit` | `wit/zig/skein_wit.zig` | the same calls as `sk` over the WIT interface `skein:kernel/skein`, for a WASI 0.2 component build |
-| `cabi` | `wit/zig/cabi.zig` | `malloc`/`realloc`/`free`/`abort`/`strlen` for wit-bindgen's C bindings, without wasi-libc |
 
-`wit/` is the WIT package `skein:kernel@0.1.0` and the WASI 0.2.12 packages
-it depends on (`wit/README.md`). The ABI itself (what the kernel answers) is
-skein's `kernel-zig/README.md`, "The host surface".
+The ABI itself (what the kernel answers) is skein's `kernel-zig/README.md`,
+"The host surface".
 
 **skein next:** the wallet module's combined `Wallet` record, `wallet/src/overlay.zig` and the
 transaction builder are deleted (no caller at any tag): the chain is part of the host interface
@@ -212,7 +209,6 @@ fetched dependency with `../skein-sdk` (Zig's `--fork`), with no edit to any
 |---|---|
 | the ABI (imports, records, steps, facts) | skein `kernel-zig/README.md` |
 | the chain app's contract | shruggr/skein-chain `docs/CHAIN.md` |
-| the WIT package | `wit/README.md` |
 
 ## Versions
 

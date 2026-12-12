@@ -24,6 +24,5 @@
         "lib",
         "chain",
         "wallet",
-        "wit",
     },
 }

@@ -27,9 +27,6 @@
 //              key operation bsvz's ProtoWallet asks for (imports bsvz)
 //   app        an app's installed manifest, `<app>/app/etc/app.json` by path  lib/app.zig
 //              (imports cbor, sk, dagjson)
-//   cabi       malloc/realloc/free/abort/strlen for wit-bindgen's C bindings   wit/zig/cabi.zig
-//   skein_wit  the `skein` calls over the WIT interface, for a component       wit/zig/skein_wit.zig
-//              build (the C bindings compiled in: wit/bindings/c)
 //   chain      the chain library and the chain module: headers and the       chain/src/lib.zig
 //              networks' rules, merkle paths, BEEF, SPV, the envelope and
 //              pointer record, the chain's facts, the read interface, and the
@@ -42,8 +39,6 @@
 //
 // `wallet` imports the same `chain` module this package exports, so a
 // program may import either or both.
-//
-// The WIT package itself is wit/ (`dep.path("wit/…")` for a component build).
 //
 //   zig build test          every module's tests and the wallet's vector corpus, natively
 //   zig build test-wasm     the wallet's and the MST's tests built for wasm32-wasi, run under Node's WASI
@@ -72,14 +67,6 @@ pub fn build(b: *std.Build) void {
     const brc100 = b.addModule("brc100", .{ .root_source_file = b.path("lib/brc100.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "bsvz", .module = bsvz }} });
     const signer = b.addModule("signer", .{ .root_source_file = b.path("lib/signer.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "brc100", .module = brc100 } } });
     const app = b.addModule("app", .{ .root_source_file = b.path("lib/app.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "dagjson", .module = dagjson } } });
-
-    // The component glue: no wasi-libc (wit/README.md says why).
-    const cabi = b.addModule("cabi", .{ .root_source_file = b.path("wit/zig/cabi.zig"), .target = target, .optimize = optimize });
-    const wit = b.addModule("skein_wit", .{ .root_source_file = b.path("wit/zig/skein_wit.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "cabi", .module = cabi }} });
-    wit.addIncludePath(b.path("wit/bindings/c"));
-    wit.addIncludePath(b.path("wit/zig/c"));
-    wit.addCSourceFile(.{ .file = b.path("wit/bindings/c/program.c"), .flags = &.{"-O2"} });
-    wit.addObjectFile(b.path("wit/bindings/c/program_component_type.o"));
 
     const test_step = b.step("test", "every module's tests and the wallet's vector corpus, natively");
     for ([_]*std.Build.Module{ c.cid, c.cbor, c.mst, sk, dagjson, message, inscription, files, app, brc100, signer }) |m| {
