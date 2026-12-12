@@ -121,8 +121,13 @@ pub const Request = struct {
 
 /// A fact delivered to an event row's handler or an `on` class: the name it came under, its record
 /// (the fact's content), what the row's checks passed on (empty for an `on`), and the content's ID
-/// (set on a step's arrival; null in a check).
-pub const Firing = struct { name: []const u8, record: Value, passed: []const ?Value = &.{}, id: ?Id = null };
+/// (set on a step's arrival; null in a check). A subscription's delivery from another instance is
+/// passed in as a request to its route (a request row) and meets that row's door: `name` is the
+/// route, `record` the package {source, name, version, cid, record}, and `sender` who the door
+/// proved — the signer of a fact that is a signed request record addressed to this instance; null
+/// for anything else (then only a row whose role is `anyone` admits it, its checks judging the
+/// content).
+pub const Firing = struct { name: []const u8, record: Value, passed: []const ?Value = &.{}, id: ?Id = null, sender: ?Sender = null };
 
 /// What a step runs on: exactly one, at the instance's time `at` (ms).
 pub const Arrival = struct {
@@ -708,7 +713,7 @@ fn requestOf(a: Allocator, v: Value) !Request {
 
 fn firingOf(a: Allocator, v: Value) !Firing {
     if (v != .map) return bad("firing");
-    return .{ .name = Value.str(v.get("name")) orelse return bad("firing"), .record = v.get("record") orelse .null, .passed = try passedOf(a, v.get("passed")), .id = try idOf(v.get("id"), "firing id") };
+    return .{ .name = Value.str(v.get("name")) orelse return bad("firing"), .record = v.get("record") orelse .null, .passed = try passedOf(a, v.get("passed")), .id = try idOf(v.get("id"), "firing id"), .sender = try senderOf(v.get("sender")) };
 }
 
 /// An `id` as handed: absent is null; anything but a dag-cbor sha2-256 link fails the run naming it.
@@ -739,11 +744,15 @@ pub fn arrivalOf(a: Allocator, v: Value) !Arrival {
 }
 
 /// A check's argument: a request row's {row, method, path, query, headers, body, sender?}, an event
-/// row's {row, firing: {name, record}}.
+/// row's {row, firing: {name, record}}, a delivery's {row, firing: {name, record, sender}} (its
+/// sender also the input's).
 fn checkInputOf(a: Allocator, v: Value) !CheckInput {
     if (v != .map) return bad("check argument");
     const row = v.get("row") orelse Value.null;
-    if (v.get("firing")) |f| return .{ .row = row, .firing = try firingOf(a, f) };
+    if (v.get("firing")) |f| {
+        const fr = try firingOf(a, f);
+        return .{ .row = row, .firing = fr, .sender = fr.sender };
+    }
     return .{
         .method = try text(v, "method"),
         .path = try text(v, "path"),
@@ -873,6 +882,18 @@ test "the arrival: the four kinds decode" {
     const fr = try arrivalOf(a, fa.value());
     try testing.expectEqualStrings("app/ev", fr.kind.firing.name);
     try testing.expectEqualStrings("rec", fr.kind.firing.record.string);
+    try testing.expect(fr.kind.firing.sender == null);
+    // A delivery whose door proved a sender: the firing carries it.
+    var sd = cbor.MapBuilder.init(a);
+    try sd.put("key", .{ .bytes = &key });
+    try sd.put("scheme", cbor.string("signed"));
+    try f.put("sender", sd.value());
+    var fb = cbor.MapBuilder.init(a);
+    try fb.put("at", cbor.int(6));
+    try fb.put("firing", f.value());
+    const fs = try arrivalOf(a, fb.value());
+    try testing.expectEqualSlices(u8, &key, &fs.kind.firing.sender.?.key);
+    try testing.expectEqualStrings("signed", fs.kind.firing.sender.?.scheme);
 
     var l = cbor.MapBuilder.init(a);
     try l.put("value", cbor.int(3));
