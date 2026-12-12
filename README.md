@@ -49,6 +49,7 @@ answer is a failure, whose message `error` hands over. The contexts below wrap a
 | import | what |
 |---|---|
 | `input` | what the kernel hands this run (dag-cbor) |
+| `context` | what the run is part of (dag-cbor): in a step `{thread, class, method, arrival, fields?, self}`, in a call made from a step `{thread, self}`, in a check or a read `{self}` |
 | `take` | the result that did not fit the last import's `out` |
 | `error` | the message of the import that failed last |
 | `launch` | launch a thread of one of the app's classes on a value → its thread ID |
@@ -99,8 +100,16 @@ its message on stderr; `sk.report("why")` returns such an error. The full worked
 
 ### Contexts
 
-Each function is handed a context. Every context has `a` (an allocator for the run) and `self`
-(`{handle, identity}`: the instance's handle and identity key).
+Each function is handed a context. Every context has `a` (an allocator for the run), `context()` and
+`now()`. A method is handed its routing (the class and method `sk.program` calls by name), its input
+(the `sk.Arrival`) and its fields; whatever else it runs in it asks for:
+
+- `context()` → `sk.Context`: `{thread, class, method, arrival, fields, self}` in a class method (the
+  thread's ID; the routing, the input and the fields as the method was handed them; `self` the
+  instance's `{handle, identity}`); `{thread, self}` in a call made from a step; `{self}` in a check,
+  a read and their calls.
+- `now()` → the time in milliseconds, from the clock (the kernel's: the time of the call that runs
+  the step, check or read, plus the fuel spent so far).
 
 - `sk.Step` (a class method): `launch`, `wait`, `done`, `random`, `state`, `stateId`, `facts`, `read`,
   `list`, `write`, `remove`, `call`, `callAs`, `submit`.
@@ -113,8 +122,11 @@ Each function is handed a context. Every context has `a` (an allocator for the r
 
 ### Types
 
-- `sk.Arrival`: `{at, kind}`, `at` the time in milliseconds; `kind` one of `request: sk.Request`,
-  `firing: sk.Firing`, `launched: {value}`, `continuation: {outcomes: []sk.Outcome}`.
+- `sk.Arrival`: `{kind}`, one of `request: sk.Request`, `firing: sk.Firing`, `launched: {value}`,
+  `continuation: {outcomes: []sk.Outcome}`.
+- `sk.Context`: `{thread: ?sk.ThreadId, class: ?[]const u8, method: ?[]const u8, arrival: ?sk.Arrival,
+  fields: ?[]const u8, self: {handle, identity: ?[33]u8}}` (what `context()` answers; the absent parts
+  null).
 - `sk.Request`: `{method, path, query, headers, body, sender: ?{key, scheme}, passed, id}`. `body` is
   bytes. `passed` is what each of the row's checks passed on, in order. On a row that names
   `kernel.beef`, `body` is the BEEF's exact bytes as sent (parse them with `chain.beef.parse`), and

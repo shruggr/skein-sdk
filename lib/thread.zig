@@ -28,10 +28,15 @@
 //!   reads:   fn (*sk.Read, sk.Request) anyerror!sk.Value
 //!   calls:   fn (*sk.Call, sk.Value) anyerror!sk.Value   (the argument, decoded)
 //!
+//! A method is handed its routing (the class and the method: `dispatch` calls it by name), its input
+//! (the `Arrival`) and its thread's variables (the fields); nothing else. What else it runs in — the
+//! thread's ID, the instance's handle and identity — it asks for (`context()`), and the time it reads
+//! from the clock (`now()`).
+//!
 //! Every kernel call is a method of the context a function is handed (runtime stage B, E10): a step
 //! (`Step`) and a called function (`Call`) state facts, look facts up, read and write files by path
 //! and call other apps' functions; a check (`Check`) and a read row (`Read`) look up, read and call,
-//! and write nothing (they have no such method). Nothing an app is handed or answered is a hash it
+//! and write nothing (they have no such method). Every one has `context()` and `now()`. Nothing an app is handed or answered is a hash it
 //! could open: files come by path (`read`, `list`), facts by name (`facts`), functions by
 //! "<app>.<fn>" (`call`).
 //!
@@ -131,15 +136,28 @@ pub const Request = struct {
 /// content).
 pub const Firing = struct { name: []const u8, record: Value, passed: []const ?Value = &.{}, id: ?Id = null, sender: ?Sender = null };
 
-/// What a step runs on: exactly one, at the instance's time `at` (ms).
+/// What a step runs on: exactly one.
 pub const Arrival = struct {
-    at: i64,
     kind: union(enum) {
         request: Request,
         firing: Firing,
         launched: struct { value: Value },
         continuation: struct { outcomes: []const Outcome },
     },
+};
+
+/// What `context()` answers (plan-ka-step-context). In a step's own method: `thread` (its thread's
+/// ID), `class`, `method`, `arrival` and `fields` (as the method was handed them: `fields` null on a
+/// thread's first step) and `self` (the instance's handle and identity key). In a called function
+/// made from a step: `thread` and `self`. In a check, a read and their calls: `self` only (no step
+/// runs: no thread). No time: `now()` reads the clock.
+pub const Context = struct {
+    thread: ?ThreadId = null,
+    class: ?[]const u8 = null,
+    method: ?[]const u8 = null,
+    arrival: ?Arrival = null,
+    fields: ?[]const u8 = null,
+    self: Self,
 };
 
 /// How a step ends: done with a value, or waiting on threads, `method` running when all are in.
@@ -156,7 +174,18 @@ pub const DirEntry = struct { name: []const u8, kind: enum { file, dir }, size: 
 /// up, read and write files, call another app's function.
 pub const Step = struct {
     a: Allocator,
-    self: Self,
+
+    /// The step's context (`context()`): its thread, the routing, its input and fields, the
+    /// instance's self.
+    pub fn context(s: *Step) !Context {
+        return kernel.context(s.a);
+    }
+
+    /// The time in milliseconds: the instance's clock (the step's call's time, plus its fuel so far).
+    pub fn now(s: *Step) i64 {
+        _ = s;
+        return kernel.now();
+    }
 
     /// Launch a thread of `class` (a class of this program's app: "<class>", or "<role>.<class>")
     /// on `value` (a cbor.Value, or any type `fields` encodes): its `start` runs once this step's
@@ -292,7 +321,16 @@ pub fn Class(comptime F: type, comptime methods: anytype) type {
 /// A check's context: the instance. It looks up, reads and calls; it writes nothing.
 pub const Check = struct {
     a: Allocator,
-    self: Self,
+
+    /// The check's context: `self` (no step runs: no thread).
+    pub fn context(c: *Check) !Context {
+        return kernel.context(c.a);
+    }
+    /// As `Step.now`: the arrival's time, plus the check's fuel so far.
+    pub fn now(c: *Check) i64 {
+        _ = c;
+        return kernel.now();
+    }
 
     /// As `Step.facts` (with `source` "chain" in the query: the chain area's facts, [{name,
     /// version, cid, record}]; no other source: no instance reads another).
@@ -364,8 +402,17 @@ pub const Verdict = union(enum) { pass: ?Value, refuse: Refuse };
 /// A read row's context: the instance and the row. It looks up, reads and calls; it writes nothing.
 pub const Read = struct {
     a: Allocator,
-    self: Self,
     row: Value,
+
+    /// The read's context: `self` (no step runs: no thread).
+    pub fn context(r: *Read) !Context {
+        return kernel.context(r.a);
+    }
+    /// As `Step.now`: the arrival's time, plus the read's fuel so far.
+    pub fn now(r: *Read) i64 {
+        _ = r;
+        return kernel.now();
+    }
 
     /// As `Check.facts`.
     pub fn facts(r: *Read, query: Value) !Value {
@@ -392,8 +439,17 @@ pub const Read = struct {
 /// was made under, as the kernel checked it; null for an unnamed call.
 pub const Call = struct {
     a: Allocator,
-    self: Self,
     as: ?[]const u8 = null,
+
+    /// The call's context: `thread` (made from a step: that step's thread) and `self`.
+    pub fn context(c: *Call) !Context {
+        return kernel.context(c.a);
+    }
+    /// As `Step.now`: the clock of the step (or check, or read) it runs in.
+    pub fn now(c: *Call) i64 {
+        _ = c;
+        return kernel.now();
+    }
 
     /// As `Step.launch`.
     pub fn launch(c: *Call, class: []const u8, value: anytype) !ThreadId {
@@ -461,6 +517,17 @@ pub const Call = struct {
 
 /// The kernel calls behind the contexts' methods (the raw imports, sk.raw).
 const kernel = struct {
+    fn context(a: Allocator) !Context {
+        return contextOf(a, try sk.result(a, sk.raw.context, .{}));
+    }
+
+    /// The WASI clock (realtime; the kernel gives every clock the same time), in milliseconds.
+    fn now() i64 {
+        var t: u64 = 0;
+        _ = std.os.wasi.clock_time_get(.REALTIME, 1, &t);
+        return @intCast(t / std.time.ns_per_ms);
+    }
+
     fn launch(a: Allocator, class: []const u8, value: anytype) !ThreadId {
         const bytes = try cbor.encode(a, try fields.toValue(a, value));
         const c = try sk.result(a, sk.raw.launch, .{ class.ptr, n32(class.len), bytes.ptr, n32(bytes.len) });
@@ -561,13 +628,12 @@ fn n32(x: usize) u32 {
 pub fn dispatch(comptime spec: anytype, a: Allocator, in: Value) !Value {
     comptime distinctNames(spec);
     const kind = Value.str(in.get("kind")) orelse return sk.report("the input names no kind");
-    const self = try selfOf(a, in);
     if (eql(u8, kind, "step")) {
         const class = Value.str(in.get("class")) orelse return sk.report("the step names no class");
         const method = Value.str(in.get("method")) orelse return sk.report("the step names no method");
         const bytes: ?[]const u8 = if (in.get("fields")) |x| (Value.bytesOf(x) orelse return sk.report("the step's fields are not bytes")) else null;
         const arrival = try arrivalOf(a, in.get("arrival") orelse return sk.report("the step names no arrival"));
-        var s: Step = .{ .a = a, .self = self };
+        var s: Step = .{ .a = a };
         if (@hasField(@TypeOf(spec), "classes")) {
             inline for (@typeInfo(@TypeOf(spec.classes)).@"struct".fields) |c| if (eql(u8, c.name, class))
                 return @field(spec.classes, c.name).run(a, method, bytes, arrival, &s);
@@ -578,20 +644,20 @@ pub fn dispatch(comptime spec: anytype, a: Allocator, in: Value) !Value {
     const func = Value.str(in.get("fn")) orelse return sk.report("the call names no function");
     if (flag(in, "check") and @hasField(@TypeOf(spec), "checks")) {
         inline for (@typeInfo(@TypeOf(spec.checks)).@"struct".fields) |f| if (eql(u8, f.name, func)) {
-            var c: Check = .{ .a = a, .self = self };
+            var c: Check = .{ .a = a };
             return verdictValue(a, try @field(spec.checks, f.name)(&c, try checkInputOf(a, try argOf(a, in))));
         };
     }
     if (flag(in, "read") and @hasField(@TypeOf(spec), "reads")) {
         inline for (@typeInfo(@TypeOf(spec.reads)).@"struct".fields) |f| if (eql(u8, f.name, func)) {
             const arg = try argOf(a, in);
-            var r: Read = .{ .a = a, .self = self, .row = arg.get("row") orelse .null };
+            var r: Read = .{ .a = a, .row = arg.get("row") orelse .null };
             return @field(spec.reads, f.name)(&r, try requestOf(a, arg));
         };
     }
     if (@hasField(@TypeOf(spec), "calls")) {
         inline for (@typeInfo(@TypeOf(spec.calls)).@"struct".fields) |f| if (eql(u8, f.name, func)) {
-            var c: Call = .{ .a = a, .self = self, .as = Value.str(in.get("as")) };
+            var c: Call = .{ .a = a, .as = Value.str(in.get("as")) };
             return @field(spec.calls, f.name)(&c, try argOf(a, in));
         };
     }
@@ -658,6 +724,23 @@ fn selfOf(a: Allocator, in: Value) !Self {
     const s = in.get("self") orelse Value.null;
     const k = try sk.keyOf(a, s.get("identity"));
     return .{ .handle = Value.str(s.get("handle")) orelse "", .identity = if (k) |x| (if (sk.isKey(x)) x[0..33].* else null) else null };
+}
+
+/// `context()`'s answer (dag-cbor) as a Context: {thread?, class?, method?, arrival?, fields?,
+/// self}.
+pub fn contextOf(a: Allocator, bytes: []const u8) !Context {
+    const v = cbor.decode(a, bytes) catch return sk.report("context: the answer is not dag-cbor");
+    if (v != .map) return sk.report("context: the answer is not a map");
+    const thread: ?ThreadId = if (v.get("thread")) |t| (ThreadId.fromCid(Value.cidOf(t) orelse return bad("context")) orelse return bad("context")) else null;
+    const fields_bytes: ?[]const u8 = if (v.get("fields")) |f| (Value.bytesOf(f) orelse return bad("context")) else null;
+    return .{
+        .thread = thread,
+        .class = Value.str(v.get("class")),
+        .method = Value.str(v.get("method")),
+        .arrival = if (v.get("arrival")) |x| try arrivalOf(a, x) else null,
+        .fields = fields_bytes,
+        .self = try selfOf(a, v),
+    };
 }
 
 fn bad(comptime what: []const u8) error{Reported} {
@@ -737,14 +820,13 @@ fn idOf(v: ?Value, comptime what: []const u8) !?Id {
     return Id.fromValue(x) orelse bad(what);
 }
 
-/// An arrival: {at, request | firing | launched | continuation}.
+/// An arrival: {request | firing | launched | continuation}.
 pub fn arrivalOf(a: Allocator, v: Value) !Arrival {
     if (v != .map) return bad("arrival");
-    const at = std.math.cast(i64, Value.intOf(v.get("at")) orelse return bad("arrival")) orelse return bad("arrival");
-    if (v.get("request")) |r| return .{ .at = at, .kind = .{ .request = try requestOf(a, r) } };
-    if (v.get("firing")) |f| return .{ .at = at, .kind = .{ .firing = try firingOf(a, f) } };
-    if (v.get("launched")) |l| return .{ .at = at, .kind = .{ .launched = .{ .value = l.get("value") orelse .null } } };
-    if (v.get("continuation")) |c| return .{ .at = at, .kind = .{ .continuation = .{ .outcomes = try outcomesOf(a, c) } } };
+    if (v.get("request")) |r| return .{ .kind = .{ .request = try requestOf(a, r) } };
+    if (v.get("firing")) |f| return .{ .kind = .{ .firing = try firingOf(a, f) } };
+    if (v.get("launched")) |l| return .{ .kind = .{ .launched = .{ .value = l.get("value") orelse .null } } };
+    if (v.get("continuation")) |c| return .{ .kind = .{ .continuation = .{ .outcomes = try outcomesOf(a, c) } } };
     return bad("arrival");
 }
 
@@ -940,7 +1022,8 @@ fn cBad(_: *Counter, _: Arrival, s: *Step) anyerror!Next {
 
 fn passA(c: *Check, in: CheckInput) anyerror!Verdict {
     if (in.firing != null) return .{ .refuse = .{ .status = 400, .reason = "a request row's" } };
-    if (in.sender == null) return .{ .refuse = .{ .status = 401, .code = "ERR_UNSIGNED", .reason = c.self.handle } };
+    _ = c;
+    if (in.sender == null) return .{ .refuse = .{ .status = 401, .code = "ERR_UNSIGNED", .reason = "unsigned" } };
     return .{ .pass = cbor.string(header(in.headers, "X-Thing") orelse "") };
 }
 
@@ -955,7 +1038,6 @@ fn callIt(c: *Call, arg: Value) anyerror!Value {
     var m = cbor.MapBuilder.init(c.a);
     try m.put("arg", arg);
     if (c.as) |n| try m.put("as", cbor.string(n));
-    try m.put("handle", cbor.string(c.self.handle));
     return m.value();
 }
 
@@ -967,15 +1049,12 @@ const Spec = .{
 };
 
 fn stepInput(a: Allocator, class: []const u8, method: []const u8, fb: ?[]const u8, arrival: Value) !Value {
-    var self = cbor.MapBuilder.init(a);
-    try self.put("handle", cbor.string("t"));
     var m = cbor.MapBuilder.init(a);
     try m.put("kind", cbor.string("step"));
     try m.put("class", cbor.string(class));
     try m.put("method", cbor.string(method));
     if (fb) |b| try m.put("fields", .{ .bytes = b });
     try m.put("arrival", arrival);
-    try m.put("self", self.value());
     return m.value();
 }
 
@@ -996,9 +1075,46 @@ fn requestArrival(a: Allocator, body: []const u8, sender: ?[33]u8) !Value {
     }
     try q.put("passed", .{ .array = try a.dupe(Value, &.{ cbor.string("a"), .null }) });
     var m = cbor.MapBuilder.init(a);
-    try m.put("at", cbor.int(5));
     try m.put("request", q.value());
     return m.value();
+}
+
+test "plan-ka-step-context: context()'s answer decodes — a step's {thread, class, method, arrival, fields?, self}, a call's {thread, self}, a check's or a read's {self}" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const key = [_]u8{2} ++ [_]u8{5} ** 32;
+    const t = try tid(a, "t");
+    var self = cbor.MapBuilder.init(a);
+    try self.put("handle", cbor.string("inst"));
+    try self.put("identity", .{ .bytes = &key });
+    var m = cbor.MapBuilder.init(a);
+    try m.put("thread", cbor.cidv(t.cid()));
+    try m.put("class", cbor.string("counter"));
+    try m.put("method", cbor.string("next"));
+    try m.put("arrival", try requestArrival(a, "hi", null));
+    try m.put("fields", .{ .bytes = "f" });
+    try m.put("self", self.value());
+    const c = try contextOf(a, try cbor.encode(a, m.value()));
+    try testing.expectEqualSlices(u8, t.cid(), c.thread.?.cid());
+    try testing.expectEqualStrings("counter", c.class.?);
+    try testing.expectEqualStrings("next", c.method.?);
+    try testing.expectEqualStrings("hi", c.arrival.?.kind.request.body);
+    try testing.expectEqualStrings("f", c.fields.?);
+    try testing.expectEqualStrings("inst", c.self.handle);
+    try testing.expectEqualSlices(u8, &key, &c.self.identity.?);
+    // A call made from a step: its thread and the instance.
+    var cm = cbor.MapBuilder.init(a);
+    try cm.put("thread", cbor.cidv(t.cid()));
+    try cm.put("self", self.value());
+    const cc = try contextOf(a, try cbor.encode(a, cm.value()));
+    try testing.expect(cc.thread != null and cc.class == null and cc.method == null and cc.arrival == null and cc.fields == null);
+    // A check or a read: the instance only.
+    var km = cbor.MapBuilder.init(a);
+    try km.put("self", self.value());
+    const kc = try contextOf(a, try cbor.encode(a, km.value()));
+    try testing.expect(kc.thread == null and kc.arrival == null);
+    try testing.expectEqualStrings("inst", kc.self.handle);
 }
 
 test "the arrival: the four kinds decode" {
@@ -1007,7 +1123,6 @@ test "the arrival: the four kinds decode" {
     const a = arena.allocator();
     const key = [_]u8{2} ++ [_]u8{7} ** 32;
     const r = try arrivalOf(a, try requestArrival(a, "hi", key));
-    try testing.expectEqual(@as(i64, 5), r.at);
     try testing.expectEqualStrings("hi", r.kind.request.body);
     try testing.expectEqualStrings("yes", header(r.kind.request.headers, "X-THING").?);
     try testing.expectEqualSlices(u8, &key, &r.kind.request.sender.?.key);
@@ -1020,7 +1135,6 @@ test "the arrival: the four kinds decode" {
     try f.put("record", cbor.string("rec"));
     try f.put("passed", .{ .array = &.{} });
     var fa = cbor.MapBuilder.init(a);
-    try fa.put("at", cbor.int(6));
     try fa.put("firing", f.value());
     const fr = try arrivalOf(a, fa.value());
     try testing.expectEqualStrings("app/ev", fr.kind.firing.name);
@@ -1032,7 +1146,6 @@ test "the arrival: the four kinds decode" {
     try sd.put("scheme", cbor.string("signed"));
     try f.put("sender", sd.value());
     var fb = cbor.MapBuilder.init(a);
-    try fb.put("at", cbor.int(6));
     try fb.put("firing", f.value());
     const fs = try arrivalOf(a, fb.value());
     try testing.expectEqualSlices(u8, &key, &fs.kind.firing.sender.?.key);
@@ -1041,7 +1154,6 @@ test "the arrival: the four kinds decode" {
     var l = cbor.MapBuilder.init(a);
     try l.put("value", cbor.int(3));
     var la = cbor.MapBuilder.init(a);
-    try la.put("at", cbor.int(7));
     try la.put("launched", l.value());
     try testing.expectEqual(@as(i128, 3), (try arrivalOf(a, la.value())).kind.launched.value.int);
 
@@ -1055,7 +1167,6 @@ test "the arrival: the four kinds decode" {
     var c = cbor.MapBuilder.init(a);
     try c.put("outcomes", .{ .array = try a.dupe(Value, &.{ v.value(), x.value() }) });
     var ca = cbor.MapBuilder.init(a);
-    try ca.put("at", cbor.int(8));
     try ca.put("continuation", c.value());
     const co = (try arrivalOf(a, ca.value())).kind.continuation.outcomes;
     try testing.expectEqualStrings("ok", co[0].value.string);
@@ -1071,7 +1182,6 @@ fn withBody(a: Allocator, body: ?Value) !Value {
     for (arr.get("request").?.map) |e| if (!eql(u8, e.key, "body")) try q.put(e.key, e.value);
     if (body) |b| try q.put("body", b);
     var m = cbor.MapBuilder.init(a);
-    try m.put("at", cbor.int(5));
     try m.put("request", q.value());
     return m.value();
 }
@@ -1110,7 +1220,6 @@ test "a kernel.beef row's request: the body is the BEEF's bytes, kernel.beef's `
     for (arr.get("request").?.map) |e| if (!eql(u8, e.key, "passed")) try q.put(e.key, e.value);
     try q.put("passed", .{ .array = try a.dupe(Value, &.{ cbor.string("an app check's"), pass.value() }) });
     var m = cbor.MapBuilder.init(a);
-    try m.put("at", cbor.int(5));
     try m.put("request", q.value());
     const r = (try arrivalOf(a, m.value())).kind.request;
     try testing.expectEqualStrings(beef, r.body);
@@ -1145,7 +1254,6 @@ test "program: a class's methods run over its fields; a wait names the method; d
     var c = cbor.MapBuilder.init(a);
     try c.put("outcomes", .{ .array = try a.dupe(Value, &.{v.value()}) });
     var ca = cbor.MapBuilder.init(a);
-    try ca.put("at", cbor.int(9));
     try ca.put("continuation", c.value());
     const out2 = try dispatch(Spec, a, try stepInput(a, "counter", "next", fb, ca.value()));
     const d = out2.get("next").?.get("done").?;
@@ -1174,8 +1282,6 @@ test "program: a check's verdict, a read's request, a call's input" {
     const a = arena.allocator();
     const key = [_]u8{3} ++ [_]u8{9} ** 32;
     const req = (try requestArrival(a, "b", key)).get("request").?;
-    var self = cbor.MapBuilder.init(a);
-    try self.put("handle", cbor.string("inst"));
     // A check: {pass: value} for a signed request, {refuse} for an unsigned one.
     var arg = cbor.MapBuilder.init(a);
     for (req.map) |e| if (!eql(u8, e.key, "passed")) try arg.put(e.key, e.value);
@@ -1185,7 +1291,6 @@ test "program: a check's verdict, a read's request, a call's input" {
     try in.put("fn", cbor.string("passa"));
     try in.put("check", .{ .bool = true });
     try in.put("arg", .{ .bytes = try cbor.encode(a, arg.value()) });
-    try in.put("self", self.value());
     const p = try dispatch(Spec, a, in.value());
     try testing.expectEqualStrings("yes", p.get("pass").?.string);
     var unsigned = cbor.MapBuilder.init(a);
@@ -1194,7 +1299,7 @@ test "program: a check's verdict, a read's request, a call's input" {
     const r = (try dispatch(Spec, a, in.value())).get("refuse").?;
     try testing.expectEqual(@as(i128, 401), r.get("status").?.int);
     try testing.expectEqualStrings("ERR_UNSIGNED", r.get("code").?.string);
-    try testing.expectEqualStrings("inst", r.get("reason").?.string);
+    try testing.expectEqualStrings("unsigned", r.get("reason").?.string);
     try testing.expect((try verdictValue(a, .{ .pass = null })).get("pass").? == .null);
     try testing.expect((try verdictValue(a, .{ .refuse = .{ .status = 400, .reason = "x" } })).get("refuse").?.get("code") == null);
     // A read: the request with its passed list.
@@ -1209,17 +1314,15 @@ test "program: a check's verdict, a read's request, a call's input" {
     const ra = try dispatch(Spec, a, rd.value());
     try testing.expectEqualStrings("/p", ra.get("path").?.string);
     try testing.expectEqual(@as(i128, 2), ra.get("passed").?.int);
-    // A called function: its argument decoded, the name it was called under, the instance; an
-    // unknown function fails.
+    // A called function: its argument decoded, the name it was called under; an unknown function
+    // fails.
     var cl = cbor.MapBuilder.init(a);
     try cl.put("kind", cbor.string("call"));
     try cl.put("fn", cbor.string("callit"));
     try cl.put("arg", .{ .bytes = try cbor.encode(a, cbor.string("x")) });
-    try cl.put("self", self.value());
     const got = try dispatch(Spec, a, cl.value());
     try testing.expectEqualStrings("x", got.get("arg").?.string);
     try testing.expect(got.get("as") == null);
-    try testing.expectEqualStrings("inst", got.get("handle").?.string);
     try cl.put("as", cbor.string("2/certificate signature"));
     try testing.expectEqualStrings("2/certificate signature", (try dispatch(Spec, a, cl.value())).get("as").?.string);
     try cl.put("arg", .{ .bytes = "\xff" });
@@ -1243,7 +1346,7 @@ test "Next and the step output: done, and wait's CIDs and method" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var s: Step = .{ .a = a, .self = .{ .handle = "", .identity = null } };
+    var s: Step = .{ .a = a };
     var ids = [_]ThreadId{ try tid(a, "1"), try tid(a, "2") };
     var name = "both".*;
     const w = try s.wait(&ids, &name);
@@ -1364,7 +1467,6 @@ test "P6 (runtime stage B, objects): requestOf and firingOf read `id`; absent is
     for (arr.get("request").?.map) |e| try q.put(e.key, e.value);
     try q.put("id", cbor.cidv(c));
     var m = cbor.MapBuilder.init(a);
-    try m.put("at", cbor.int(5));
     try m.put("request", q.value());
     try testing.expectEqualSlices(u8, c, (try arrivalOf(a, m.value())).kind.request.id.?.cid());
     try testing.expect((try arrivalOf(a, arr)).kind.request.id == null);

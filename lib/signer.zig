@@ -18,7 +18,7 @@
 //! The key operations the instance's wallet answers are BRC-100 8 getPublicKey, 11 encrypt, 12 decrypt,
 //! 13 createHmac, 15 createSignature (over a digest); every verdict (verifySignature, verifyHmac) is
 //! the program's own, with bsvz. What needs no private key needs no thread: the identity is the
-//! step's `self.identity`.
+//! context's `self.identity` (`context()`).
 //!
 //! The one signer is the signer app (shruggr/skein-signer, the module the kernel runs, kept outside
 //! genesis): it holds the kernel service `signer` (`sk.Call.sign`) and serves every other program's

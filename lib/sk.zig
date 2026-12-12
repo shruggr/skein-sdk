@@ -8,7 +8,7 @@
 //!
 //! skein next, the step model (thread.zig, re-exported here): a program's entry is `sk.program`. A
 //! thread is fields plus methods, a class (`sk.Class`); a step is one method run over the fields and
-//! ONE arrival, ending done with a value or waiting on threads (`Step.wait`), the method named there
+//! ONE arrival (what else it runs in it asks for: `context()`; the time is the clock's: `now()`), ending done with a value or waiting on threads (`Step.wait`), the method named there
 //! running once all of them are at rest. Later work is `Step.launch` (a thread of a class of the
 //! app), a wait, and `on(name, class)`. A thread's fields are the kernel's to hold (`fields`): there
 //! are no kept records and no `await`.
@@ -31,6 +31,8 @@ pub const Outcome = thread.Outcome;
 pub const Request = thread.Request;
 pub const Firing = thread.Firing;
 pub const Arrival = thread.Arrival;
+pub const Context = thread.Context;
+pub const contextOf = thread.contextOf;
 pub const StepRecord = thread.StepRecord;
 pub const StepFact = thread.StepFact;
 pub const StepArrival = thread.StepArrival;
@@ -60,6 +62,10 @@ pub fn io() std.Io {
 
 pub const raw = struct {
     pub extern "skein" fn input(out: [*]u8, cap: u32) i32;
+    /// The running program's context (dag-cbor): in a step {thread, class, method, arrival, fields?,
+    /// self}; in a call made from a step {thread, self}; in a check or a read {self} (thread.zig
+    /// `Context`).
+    pub extern "skein" fn context(out: [*]u8, cap: u32) i32;
     /// skein next: a thread of `class` (a class of the launching program's app) on `value`
     /// (dag-cbor) → its identity (a binary CID).
     pub extern "skein" fn launch(class: [*]const u8, class_len: u32, value: [*]const u8, value_len: u32, out: [*]u8, cap: u32) i32;
