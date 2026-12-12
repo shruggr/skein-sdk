@@ -34,7 +34,7 @@
 //              networks' rules, merkle paths, BEEF, SPV, the envelope and
 //              pointer record, the chain's facts, the read interface, and the
 //              module's methods (`module`: headers, follow-on, proof, the
-//              check `chain.beef`, the rejection (`kernel.reject`) and their
+//              check `kernel.beef`, the rejection (`kernel.reject`) and their
 //              recordings)
 //              (shruggr/skein#78; plan-chain-module.md; over bsvz)
 //   wallet     the wallet library over `chain` (re-exported under the same    wallet/src/lib.zig

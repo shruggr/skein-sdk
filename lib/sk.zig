@@ -94,8 +94,8 @@ pub fn sourceQuery(a: Allocator, source: []const u8, query: Value) !Value {
 }
 
 /// A service request (plan-host-events.md section 9): the kernel states the fact
-/// `kernel/srv/<service>/<path>` under its own name, {kind: "event", event, app: "kernel", from: <the
-/// calling app>, request: `record`}, listed on this step's update; the host's service of that name
+/// `kernel/srv/<service>/<path>` under its own name, {from: <the calling app>, request: `record`}, in
+/// this step's facts; the host's service of that name
 /// reads it from the store. No permission check, no answer, no thread. `service` is one name segment,
 /// `path` not empty (with it, a fact's name); neither holds NUL. Only in a step: refused in a check,
 /// a read row and a kernel call. Kept when the step ends without error.
@@ -137,7 +137,7 @@ pub fn unsubscribe(a: Allocator, source: []const u8, fact: []const u8, route: []
     return srv(a, SUB_SERVICE, try subscriptionPath(a, source, fact), try subscriptionRecord(a, route, true));
 }
 
-/// `on(name, fn)` (shruggr/skein 0.5.2; skein next: always a class): `func` names a class of the
+/// `on(name, fn)` (always a class): `func` names a class of the
 /// calling app — "<role>.<class>", or "<class>" for an app with one program — whose `start` runs on
 /// each fact named `name` exactly that lands after this step, with `{firing: {name, record}}`. Kept
 /// when the step ends without error; refused in a kernel call.
@@ -145,7 +145,7 @@ pub fn on(name: []const u8, func: []const u8) !void {
     if (raw.on(name.ptr, n32(name.len), func.ptr, n32(func.len)) < 0) return failed();
 }
 
-/// End the calling app's one subscription of `func` to `name` (shruggr/skein 0.5.3) — the same two
+/// End the calling app's one subscription of `func` to `name` — the same two
 /// arguments as `on`; its other subscriptions to `name` stay. When the step ends without error;
 /// refused in a kernel call.
 pub fn off(name: []const u8, func: []const u8) !void {
@@ -185,10 +185,6 @@ pub fn result(a: Allocator, f: anytype, args: anytype) ![]u8 {
 fn input(a: Allocator) !Value {
     return cbor.decode(a, try result(a, raw.input, .{}));
 }
-
-// There is no `subscribe` import (skein-sdk 0.3.0, shruggr/skein#77): the route table is the
-// kernel's, changed by root's requests at a `kernel.route` row, never by a program import. (The
-// chain slice's `subscribe` above is the service request `sub` through `srv`, not a route.)
 
 /// Write the run's answer (stdout) as dag-cbor.
 fn answer(a: Allocator, v: Value) !void {

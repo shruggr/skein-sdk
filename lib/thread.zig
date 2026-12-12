@@ -9,6 +9,11 @@
 //! with their outcomes in the wait's order (`continuation`). A check answers a Verdict; a read row's
 //! function answers {status, type?, headers?, body}; a called function (app to app) answers a value.
 //!
+//! What a check's pass guarantees: a check's reads are held at the ADMITTING step only — that step's
+//! write is refused, and the checks run again, if a fact a check read changed before it lands. The
+//! handler runs at a LATER step (the thread's next, its own due call) and decides over the state it
+//! reads there: `passed` is what a check saw, not a promise that it still holds.
+//!
 //!   pub fn main() u8 {
 //!       return sk.program(.{
 //!           .classes = .{ .create = sk.Class(struct {}, .{ .start = create }) },
@@ -101,7 +106,8 @@ pub const Outcome = union(enum) { value: Value, failed: Failure };
 
 /// A request: the payload's fields (the path is the route), its proven sender (absent for an
 /// unsigned request), what each of the row's checks passed on, in row order (a kernel check's
-/// is null), and its ID (the request package's; set on a step's arrival, null in a read).
+/// is null), and its ID (the request package's; set on a step's arrival, null in a read). `passed`
+/// is what the checks saw at the admitting step, not a promise that it still holds (the header).
 pub const Request = struct {
     method: []const u8,
     path: []const u8,
@@ -282,7 +288,7 @@ pub const Check = struct {
     self: Self,
 
     /// As `Step.facts` (with `source` in the query: that source's facts, [{name, version, cid,
-    /// record}], until the chain stage).
+    /// record}]).
     pub fn facts(c: *Check, query: Value) !Value {
         return kernel.facts(c.a, query);
     }
@@ -325,7 +331,8 @@ pub const Refuse = struct { status: u16, code: ?[]const u8 = null, reason: []con
 pub const Passed = struct { txid: [32]u8, version: u64, status: []const u8 };
 /// What `submit` came to: passed, or the chain's refusal as it is.
 pub const Submitted = union(enum) { pass: Passed, refused: Refuse };
-/// A check's answer: pass, handing `value` on to the handler (`passed`), or refuse.
+/// A check's answer: pass, handing `value` on to the handler (`passed`), or refuse. A pass holds
+/// at the admitting step only (the header).
 pub const Verdict = union(enum) { pass: ?Value, refuse: Refuse };
 
 /// A read row's context: the instance and the row. It looks up, reads and calls; it writes nothing.

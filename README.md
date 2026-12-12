@@ -4,25 +4,23 @@ The Zig package a program for a [skein](https://github.com/shruggr/skein)
 is written against: the `skein` imports, the codecs, the app-calling helper,
 the chain library and the wallet library. skein's kernel and its own
 programs build against it too, so each file has one copy, here. Version
-**0.17.0**, Zig 0.16.0.
+**0.22.1**, Zig 0.16.0 (the skein-next work on this branch is unreleased).
 
 ## What it is
 
 | module | file | what |
 |---|---|---|
-| `sk` | `lib/sk.zig`, `lib/thread.zig`, `lib/fields.zig` | the preview1 `skein` imports (`input`, `launch`, `sign`, `state`, `stateId`, `facts`, `read`, `list`, `write`, `remove`, `call`, `callAs`, `on`, `off`, `srv`, `submit`; no import opens a block by its hash) and the program of the step model: `sk.program(.{.classes, .checks, .reads, .calls})` reads the input and runs a class's method (`sk.Class(Fields, .{.start = …, …})`, one method over ONE arrival — `request`, `firing`, `launched` or `continuation` — ending `s.done(value)` or `s.wait(threads, method)`), a check (`CheckInput` → `Verdict`: `.pass` or `.refuse`), a read (`Request` → its answer) or a called function (`fn (c: *sk.Call, arg: sk.Value)` → its value; `c.as` the name it was called under). Every kernel call is a method of the context a function is handed: `sk.Step` — `launch`, `state(fact)`, `stateId(name, id)`, `facts(query)`, `read(path)`, `list(dir)`, `write(path, bytes)`, `remove(path)`, `call("<app>.<fn>", arg)`, `callAs(ref, name, arg)`, `random`, `submit(beef)` (a BEEF handed to the chain: what it would record rides the step's write, and the instance follows the transaction; `sk.Submitted` — `.pass` {txid, version, status} or `.refused`); `sk.Call` — the same but `wait`/`done`, plus `sign(frame)`; `sk.Check` — `facts`, `read`, `list`, `call`, `submit` (what the chain would record rides the admitting step); `sk.Read` — `facts`, `read`, `list`, `call` (it writes nothing). A file's path starts with a head's name (`accounts/app/www/index.html`); an app writes under `<app>/<head>/…`. A fact is a name and a content: `state({event: <name>, …})` stores the map without `event` under its own hash and answers its `sk.Id` (one content under many names is one block); `stateId(name, id)` lists an `sk.Id` the kernel handed into the step (the request's or firing's `id`, a fact row's `id`, what the step stated, or the thread's opening arrival) with nothing stored. Fact rows are `{name, version: {tick, i}, record, id}` — `version` the instance's step (`tick`) that stated it and the statement's position in that step (`i`: 0 the step's own, 1, 2, … what it stated), the order of the index — and `after` takes a version (`sk.Id.fromValue(row.get("id"))`; a `source` row has no `id`, its `version` that source's opaque bytes). A step's `Request` and `Firing` carry `id`; a check's and a read's do not. A request's `body` is bytes (absent or null: empty; anything else fails the run); `fields` encodes a class's fields |
+| `sk` | `lib/sk.zig`, `lib/thread.zig`, `lib/fields.zig` | the preview1 `skein` imports (`input`, `launch`, `sign`, `state`, `stateId`, `facts`, `read`, `list`, `write`, `remove`, `call`, `callAs`, `on`, `off`, `srv`, `submit`; no import opens a block by its hash) and the program of the step model: `sk.program(.{.classes, .checks, .reads, .calls})` reads the input and runs a class's method (`sk.Class(Fields, .{.start = …, …})`, one method over ONE arrival — `request`, `firing`, `launched` or `continuation` — ending `s.done(value)` or `s.wait(threads, method)`), a check (`CheckInput` → `Verdict`: `.pass` or `.refuse`; a pass holds at the admitting step only — the handler runs at a later step and decides over what it reads there), a read (`Request` → its answer) or a called function (`fn (c: *sk.Call, arg: sk.Value)` → its value; `c.as` the name it was called under). Every kernel call is a method of the context a function is handed: `sk.Step` — `launch`, `state(fact)`, `stateId(name, id)`, `facts(query)`, `read(path)`, `list(dir)`, `write(path, bytes)`, `remove(path)`, `call("<app>.<fn>", arg)`, `callAs(ref, name, arg)`, `random`, `submit(beef)` (a BEEF handed to the chain: what it would record rides the step's write, and the instance follows the transaction; `sk.Submitted` — `.pass` {txid, version, status} or `.refused`); `sk.Call` — the same but `wait`/`done`, plus `sign(frame)`; `sk.Check` — `facts`, `read`, `list`, `call`, `submit` (what the chain would record rides the admitting step); `sk.Read` — `facts`, `read`, `list`, `call` (it writes nothing). A file's path starts with a head's name (`accounts/app/www/index.html`); an app writes under `<app>/<head>/…`. A fact is a name and a content: `state({event: <name>, …})` stores the map without `event` under its own hash and answers its `sk.Id` (one content under many names is one block); `stateId(name, id)` lists an `sk.Id` the kernel handed into the step (the request's or firing's `id`, a fact row's `id`, what the step stated, or the thread's opening arrival) with nothing stored. Fact rows are `{name, version: {tick, i}, record, id}` — `version` the instance's step (`tick`) that stated it and the statement's position in that step (`i`: 0 the step's own, 1, 2, … what it stated), the order of the index — and `after` takes a version (`sk.Id.fromValue(row.get("id"))`; a `source` row has no `id`, its `version` that source's opaque bytes). A step's `Request` and `Firing` carry `id`; a check's and a read's do not. A request's `body` is bytes (absent or null: empty; anything else fails the run); `fields` encodes a class's fields |
 | `app` | `lib/app.zig` | an app's installed manifest, read by path: `manifestOf(c, app)` reads `<app>/app/etc/app.json` through the context `c` |
-| `filter` | `lib/filter.zig` | answering as a filter (skein `docs/APPS.md` §2, shruggr/skein#143): `reject`, `answer`, `pass` (a principal, a rewritten request, blocks), `answerOf` (a route handler's http answer as a filter's), `isFilter`, `write` |
 | `files` | `lib/files.zig` | files by path for an http handler (shruggr/skein#125, moved out of skein-static): `serve(r, r.row, req, "<app>/app", rowOptions(r.row))` (a read's `r: *sk.Read`, `req: sk.Request`) answers the request from the directory at that path under the row's `root`, read through `r.read`/`r.list`, with its `index` for a directory, a 301 for a directory named without its `/`, the SHA-256 of the bytes as the ETag (304 on `If-None-Match`), the content type by extension, 404 (missing, `..`, NUL, a bad escape) and 405 (`Allow: GET, HEAD`) |
 | `brc100` | `lib/brc100.zig` | the BRC-100 wire frames of the ProtoWallet's key operations (8, 11-16) and their result frames, and the frame of each key operation bsvz's `ProtoWalletWith` asks of its key operations, the answers read into bsvz's types: the one builder and decoder the kernel (its signing check, its own asks), the signer client and the signer app use |
 | `signer` | `lib/signer.zig` | key work as a signing thread (skein next): `launch(s, frame)`, `launchAs` (under a purpose: `1/<protocol>`, `2/<protocol>`, `*`; a protocol BRC-43 refuses is no name) and `launchAny` call the signer app's `signer.sign` (`REF`) from the context `s` and answer its `sk.ThreadId`; the step waits on it, and its continuation reads the thread's `sk.Outcome` with `outcome` (the BRC-100 result frame, or the failure's message) |
 | `cbor` | `src/cbor.zig` | dag-cbor values, canonical encode/decode, the CID of a value |
 | `cid` | `src/cid.zig` | CIDs: parse, format; the codecs skein uses (raw, dag-cbor, git-raw, bitcoin-block, bitcoin-tx) |
-| `mst` | `src/mst.zig` | Merkle search trees over dag-cbor blocks: the kernel's index maps and every app's maps; `range`, `prefixed`, `floor` (the greatest key at or below one), `rangeBack` (a window greatest first, stopped at a limit) |
+| `mst` | `src/mst.zig` | Merkle search trees over dag-cbor blocks: the chain library's `Store` and an app's maps (the kernel does not use it); `range`, `prefixed`, `floor` (the greatest key at or below one), `rangeBack` (a window greatest first, stopped at a limit) |
 | `dagjson` | `lib/dagjson.zig` | dag-json (manifests, `etc/*.json`) |
 | `message` | `lib/message.zig` | the mail record: `shapeProblem` (its shape and body; who sent it is the transport's to prove — a BRC-104 session, libp2p) and `problem` (plus the signature of the records that sign themselves: a claim, a host provider's answer; BRC-169's signing, checked with the sender's key alone) |
 | `inscription` | `lib/inscription.zig` | script ops read as go-sdk's `script.ReadOp` reads them (`readPush`, `readOp`: `OP_RETURN` is an ordinary op, unlike bsvz's iterator) and the 1Sat `ord` envelope (`envelope` → `Inscription`) as 1sat-stack finds it; std only; moved from skein-1color |
-| `brc104` | `lib/brc104.zig` | BRC-103/104 framing for a server program (the front door); a client is the kernel's `authfetch` |
 | `chain` | `chain/src/lib.zig` | the chain library and the chain module (over bsvz; skein-next plan-chain-module.md): headers and the networks' rules (pow limit, the DAA from mainnet's 504,032: `daa`, script-rule heights), BEEF (V1, V2, Atomic, Outpoint, Subject — BRC-233; one parser), the BEEF envelope and pointer record with each BUMP inline (`record.wireOf`: the exact bytes back), SPV with the per-input flag word, merkle paths as IPLD nodes, the chain's fact names and records (`facts`), the read interface and its rules (`read`: statuses, spenders, proofs, `beefOf`), and `module`, run by the host as its own wasm (the kernel asks it through the host function `chain.check`): headers, the follow-on, proofs, a BEEF's check and recording in one call (`checkBeef`, under the kernel's `kernel.beef`), the rejection (the kernel operation `kernel.reject`, the chain instance's), and a followed transaction's status with its proof (`statusOf`) — each returns the writes, reliances and blocks for the host to commit as one conditioned write |
 | `wallet` | `wallet/src/lib.zig` | the wallet library over `chain` (re-exported under the same names): BRC-29 and the BRC-100 wire frames |
 | `skein_wit` | `wit/zig/skein_wit.zig` | the same calls as `sk` over the WIT interface `skein:kernel/skein`, for a WASI 0.2 component build |
@@ -30,26 +28,26 @@ programs build against it too, so each file has one copy, here. Version
 
 `wit/` is the WIT package `skein:kernel@0.1.0` and the WASI 0.2.12 packages
 it depends on (`wit/README.md`). The ABI itself (what the kernel answers) is
-specified in skein's `docs/VM.md`.
+skein's `kernel-zig/README.md`, "The host surface".
 
 **skein next:** the wallet module's combined `Wallet` record, `wallet/src/overlay.zig` and the
-transaction builder are deleted (no caller at any tag): the chain state is the chain app's, an
-overlay's records are shruggr/skein-overlay's. The wallet module keeps BRC-29 and the wire frames.
+transaction builder are deleted (no caller at any tag): the chain is part of the host interface
+(the `chain` module run by the host), an overlay's records are shruggr/skein-overlay's. The wallet module keeps BRC-29 and the wire frames.
 
 ## Use it
 
 Depend on it by tag:
 
 ```
-zig fetch --save=skein_sdk https://github.com/shruggr/skein-sdk/archive/refs/tags/v0.8.0.tar.gz
+zig fetch --save=skein_sdk https://github.com/shruggr/skein-sdk/archive/refs/tags/<tag>.tar.gz
 ```
 
 which writes into `build.zig.zon`:
 
 ```zig
 .skein_sdk = .{
-    .url = "https://github.com/shruggr/skein-sdk/archive/refs/tags/v0.8.0.tar.gz",
-    .hash = "skein_sdk-0.8.0-YroFBJjiGQAPsofAfk4gxZYPzOdNK9XUNs-guXRk2FEK",
+    .url = "https://github.com/shruggr/skein-sdk/archive/refs/tags/<tag>.tar.gz",
+    .hash = "<the hash zig fetch writes>",
 },
 ```
 
@@ -165,8 +163,8 @@ Its tree is `bin/counter.wasm` (the built module) and `etc/app.json`:
 }
 ```
 
-A request to `/counter/add` is checked (`positive`: nothing is written if it refuses), its entry
-written, then its thread of the class `add` runs `start` on `{request: {method, path, query,
+A request to `/counter/add` is checked (`positive`: nothing is written if it refuses), its admitting
+step written (`positive`'s reads are held there only: the handler decides over what it reads), then its thread of the class `add` runs `start` on `{request: {method, path, query,
 headers, body, sender?, passed}}`; `s.done(value)` ends the thread and `value` is the request's
 answer. A method that must wait for other work ends with `s.wait(threads, "next")` (threads it
 launched with `s.launch(class, value)`, or a signing thread from `signer.launch`): the method `next`
@@ -185,12 +183,12 @@ SHA-256), `chain` and `wallet`. The SDK exports it as the module `bsvz`
 
 | pin | commit | why |
 |---|---|---|
-| `opldotdev/bsvz` `main` | `25941b5` | the library itself, with the BRC-100 ProtoWallet over external key operations (`wallet.proto_wallet`, #6) and the BRC-52 certificate code (`auth.certificates`, #4) on top of Chronicle by default, Zig 0.16 and the wasm32 cast (#2, #3) |
+| `opldotdev/bsvz` `main` | `04f154a` | the library itself, with the BRC-100 ProtoWallet over external key operations (`wallet.proto_wallet`, #6) and the BRC-52 certificate code (`auth.certificates`, #4) on top of Chronicle by default, Zig 0.16 and the wasm32 cast (#2, #3) |
 
 ## Build and test
 
 ```
-zig build test         # cid, cbor, mst, dagjson, message, brc100, signer, files, filter, app; chain/test.zig; the wallet's tests and vector corpus
+zig build test         # cid, cbor, mst, dagjson, message, brc100, signer, files, app; chain/test.zig; the wallet's tests and vector corpus
 zig build test-wasm    # the wallet's tests built for wasm32-wasi, under Node's WASI (needs node)
 ```
 
@@ -212,10 +210,7 @@ fetched dependency with `../skein-sdk` (Zig's `--fork`), with no edit to any
 
 | what | where |
 |---|---|
-| the ABI (imports, records, threads, emit) | skein `docs/VM.md` |
-| apps: tree, manifest, install, calling | skein `docs/APPS.md` |
-| the wire, the dispatch table, providers | skein `docs/MESSAGES.md` |
-| the wallet and SPV | skein `docs/WALLET.md` |
+| the ABI (imports, records, steps, facts) | skein `kernel-zig/README.md` |
 | the chain app's contract | shruggr/skein-chain `docs/CHAIN.md` |
 | the WIT package | `wit/README.md` |
 
@@ -257,8 +252,8 @@ fetched dependency with `../skein-sdk` (Zig's `--fork`), with no edit to any
 | 0.2.0 | the `app` module |
 
 skein's kernel and every program in skein pin the SDK by tag (URL and hash
-in each `build.zig.zon`). The kernel takes its codecs (`cid`, `cbor`, `mst`),
-its key-operation frames (`brc100`) and bsvz from here, so a codec change is a log format change for skein: a new
+in each `build.zig.zon`; on skein next a path dependency until release). The kernel takes its
+codecs (`cid`, `cbor`), its key-operation frames (`brc100`), the `chain` module and bsvz from here, so a codec change is a log format change for skein: a new
 tag, a new pin, and new stores. A dependency pinned by hash is a fixed
 program: a changed codec is a different program. A change to a module's API
 or to the ABI is a new minor version until 1.0.
