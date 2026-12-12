@@ -287,8 +287,8 @@ pub const Check = struct {
     a: Allocator,
     self: Self,
 
-    /// As `Step.facts` (with `source` in the query: that source's facts, [{name, version, cid,
-    /// record}]).
+    /// As `Step.facts` (with `source` "chain" in the query: the chain area's facts, [{name,
+    /// version, cid, record}]; no other source: no instance reads another).
     pub fn facts(c: *Check, query: Value) !Value {
         return kernel.facts(c.a, query);
     }

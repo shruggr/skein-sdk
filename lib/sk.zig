@@ -68,7 +68,7 @@ pub const raw = struct {
     pub extern "skein" fn callAs(ref: [*]const u8, ref_len: u32, name: [*]const u8, name_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     pub extern "skein" fn take(out: [*]u8, cap: u32) i32;
     pub extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
-    /// The fact index: {name | prefix, after?, limit?, latest?, source?} → rows (dag-cbor).
+    /// The fact index: {name | prefix, after?, limit?, latest?, source?: "chain"} → rows (dag-cbor).
     pub extern "skein" fn facts(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     /// Files by path: the first part names a head.
     pub extern "skein" fn read(path: [*]const u8, path_len: u32, out: [*]u8, cap: u32) i32;
@@ -82,10 +82,11 @@ pub const raw = struct {
 };
 
 /// The chain slice: `query` (a map) with `source` set — for a check's or a read's `facts`, a read of
-/// that source's facts: [{name, version: bytes, cid, record}] in key order (name, then version; a
-/// newer version sorts after), `after` a version. A step is refused it. A prefix read of another
-/// source is not held (a commit is not refused when it changes): a write that depends on a fact
-/// reads that fact by name.
+/// the chain area's facts (`source` "chain"; the one source: no instance reads another, so the
+/// kernel refuses any other as a malformed query): [{name, version: bytes, cid, record}] in key order
+/// (name, then version; a newer version sorts after), `after` a version. A step is refused it. A
+/// prefix read of the chain is not held (a commit is not refused when it changes): a write that
+/// depends on a fact reads that fact by name.
 pub fn sourceQuery(a: Allocator, source: []const u8, query: Value) !Value {
     var m = cbor.MapBuilder.init(a);
     if (query == .map) for (query.map) |e| if (!std.mem.eql(u8, e.key, "source")) try m.put(e.key, e.value);
@@ -122,11 +123,16 @@ pub fn subscriptionRecord(a: Allocator, route: []const u8, end: bool) !Value {
     return m.value();
 }
 
-/// The chain slice: subscribe `route` to `source`'s fact `fact` — the service request `sub`. Each
-/// statement is a subscription of its own (another app's, or another route's, stays). When the step
-/// ends without error the host's follower pings `route` with {source, fact} on each newer version;
-/// the kernel checks the calling app's latest statement naming `route` is live, reads the fact itself
-/// and hands the row's handler {source, name, version, cid, record}, each version once per route.
+/// The chain slice: subscribe `route` to `source`'s fact `fact` (`source` an instance's handle, or
+/// `chain`) — the service request `sub`. Each statement is a subscription of its own (another app's,
+/// or another route's, stays). When the step ends without error the host's follower delivers to
+/// `route` the source's latest version, then each change once, when it happens: from an instance the
+/// fact itself (its version and record, read on the host's side); from the chain area a wake-up, the
+/// kernel reading the chain's fact. The kernel checks the calling app's latest statement naming
+/// `route` is live and the version is newer than the one the route took last (else 409, and that
+/// delivery is done), and hands the row's checks and handler {source, name, version, cid, record}. A
+/// refusal ends a delivery; nothing is offered again. No order is promised: a version that arrives
+/// after a newer one was taken is refused as not newer.
 pub fn subscribe(a: Allocator, source: []const u8, fact: []const u8, route: []const u8) !void {
     return srv(a, SUB_SERVICE, try subscriptionPath(a, source, fact), try subscriptionRecord(a, route, false));
 }
