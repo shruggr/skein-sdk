@@ -1,17 +1,21 @@
-//! The BEEF envelope and pointer record (shruggr/skein#121, #146): how a BEEF that came into a skein
-//! is held. The chain module's transaction check (module.zig `pointerOf`, under the kernel's `kernel.beef`) takes
-//! the BEEF apart: each transaction stored once as its `bitcoin-tx` block (CID = txid), the merkle
-//! nodes each BUMP reveals as `bitcoin-tx` blocks of 64 bytes, and this pointer record — no raw block.
+//! The BEEF's ONE SHAPE (shruggr/skein#121, #146; request types by hash): how a BEEF is held in the
+//! store, and the object it is handed as. The shape is a function of the BEEF's bytes alone: each
+//! transaction stored once as its `bitcoin-tx` block (CID = txid), the merkle nodes each BUMP reveals as
+//! `bitcoin-tx` blocks of 64 bytes, and this pointer record — no raw block. What the chain finds of a
+//! BEEF (which header a BUMP's root is, which transactions it proves there) is the chain's own facts
+//! (`chain/proof/<root>/<txid>`, the status record linking `chain/header/<height>`), never this shape.
 //!
-//! The envelope is not BEEF (#146). Where the bytes were (an http body) the check puts the envelope, a
-//! map beside the link to the pointer record:
+//! The envelope is not BEEF (#146). Where the bytes were (an http body) the BEEF type stores the
+//! envelope, a map beside the link to the pointer record:
 //!
 //!   {form: "beef" | "atomic" | "outpoint" | "subject",   the pattern the bytes started with
 //!                                           (BRC-62/96, BRC-95, BRC-158, BRC-233)
 //!    beef: <pointer record CID>,
 //!    subject?: <bitcoin-tx CID>,            an enveloped form's subject txid (absent for "beef":
 //!                                           a bare BEEF's subject is its last transaction)
-//!    vout?: int}                            Outpoint BEEF: the subject output
+//!    vout?: int,                            Outpoint BEEF: the subject output
+//!    txid: <hex, display order>}            the subject's txid (the envelope's, or the last
+//!                                           transaction's)
 //!
 //! The pointer record is the BEEF alone, so two envelopes over the same BEEF share one record:
 //!
@@ -21,20 +25,28 @@
 //!    marks: [<int> | null | "txid", …],      per transaction: the BUMP index the wire names, none,
 //!                                            or a V2 txid-only entry
 //!    bumps: [{height,                        the block height the BUMP names
-//!             block: <bitcoin-block CID> | null,   the header whose root it gives (null: no header
-//!                                            of ours gives it)
-//!             proves: [<tx index>, …],       the transactions it proves on our chain
 //!             root: <bitcoin-tx CID>,        the root node of the tree it reveals
 //!             levels: [[{offset, flags, hash: <bitcoin-tx CID> | null}, …], …]}]}
 //!                                            the BUMP's own entries (BRC-74), level by level in wire
 //!                                            order: flags bit 0 a duplicate (no hash), bit 1 a client
 //!                                            txid; every hash a link (a txid or a merkle node)
 //!
+//! THE BEEF OBJECT is the same shape with its nodes resolved — the value a BEEF is handed as (a check
+//! and a handler on a row of the BEEF type; the chain's check; a program's `submit`):
+//!
+//!   {form, subject?, vout?, txid,            the envelope's, as stored
+//!    version, txs: [bytes | <bitcoin-tx CID>, …], marks, bumps: [{height, levels}, …]}
+//!                                            the pointer record's: each transaction its bytes (a V2
+//!                                            txid-only entry, which carries none, stays its link)
+//!
+//! The two conversions, pure: wire bytes ↔ object (`take` → `objectOf`; `wireOfObject`), and object ↔
+//! stored form and blocks (`storedOf` over `parseObject`; `objectOf`). `take` is the BEEF type's map: it
+//! refuses bytes that are not a BEEF and a BEEF that does not come back from its stored form byte for
+//! byte (NotCanonical: a varint not minimal, or BUMP flags beyond two bits; the sender re-encodes it).
 //! `wireOf` gives the exact wire bytes back from the envelope, the record and the blocks they name
-//! (lossless, what a signature covered stays reconstructible). A BUMP level written out of offset order
-//! comes back so (beef.zig keeps the wire order); a varint not minimal, or BUMP flags beyond two bits,
-//! would not, and the check refuses that BEEF (NotCanonical: the sender re-encodes); `beefOf` the BEEF a record stands for, no envelope; `parsed` the same bytes
-//! through `beef.parse`; `restore` every envelope in a value put back as its bytes.
+//! (lossless, what a signature covered stays reconstructible); `beefOf` the BEEF a record stands for,
+//! no envelope; `parsed` the same bytes through `beef.parse`; `restore` every envelope in a value put
+//! back as its bytes.
 const std = @import("std");
 const bsvz = @import("bsvz");
 const cbor = @import("cbor.zig");
@@ -79,22 +91,30 @@ fn txLink(a: Allocator, hash: [32]u8) !Value {
     return .{ .cid = try a.dupe(u8, &store_mod.hashCid(.tx, hash)) };
 }
 
-/// The envelope for a parsed BEEF whose pointer record is `pointer`.
-pub fn envelope(a: Allocator, b: beef.Beef, pointer: []const u8) !Value {
+/// The envelope for a parsed BEEF whose pointer record is `pointer` and whose subject is `subject`
+/// (internal order; its `txid`, display order).
+pub fn envelope(a: Allocator, b: beef.Beef, pointer: []const u8, subject: [32]u8) !Value {
     const form = b.formOf();
     var es: std.ArrayList(cbor.Entry) = .empty;
     try es.appendSlice(a, &.{
         .{ .key = "form", .value = .{ .text = @tagName(form) } },
         .{ .key = "beef", .value = .{ .cid = pointer } },
+        .{ .key = "txid", .value = .{ .text = try txidHex(a, subject) } },
     });
     if (form != .beef) try es.append(a, .{ .key = "subject", .value = try txLink(a, b.atomic.?) });
     if (b.vout) |o| try es.append(a, .{ .key = "vout", .value = .{ .uint = o } });
     return .{ .map = es.items };
 }
 
-/// What the check found per BUMP: the header whose merkle root it gives (null: none of ours), the
-/// transactions it proves there (indexes in wire order), and the root of the tree it reveals.
-pub const Checked = struct { block: ?[]const u8, proves: []const usize, root: [32]u8 };
+/// A txid (internal order) as the chain's facts name it: hex, display order.
+fn txidHex(a: Allocator, t: [32]u8) ![]const u8 {
+    var d = t;
+    std.mem.reverse(u8, &d);
+    return a.dupe(u8, &std.fmt.bytesToHex(d, .lower));
+}
+
+/// Per BUMP: the root of the tree it reveals (merkle.reveal).
+pub const Checked = struct { root: [32]u8 };
 
 /// The pointer record for a parsed BEEF (the shape above); `checked` is per BUMP.
 pub fn pointerRecord(a: Allocator, b: beef.Beef, checked: []const Checked) !Value {
@@ -110,8 +130,6 @@ pub fn pointerRecord(a: Allocator, b: beef.Beef, checked: []const Checked) !Valu
     }
     const bumps = try a.alloc(Value, b.bumps.len);
     for (b.bumps, bumps, checked) |p, *v, ck| {
-        const proves = try a.alloc(Value, ck.proves.len);
-        for (ck.proves, proves) |k, *x| x.* = .{ .uint = k };
         const levels = try a.alloc(Value, p.path.len);
         for (p.path, levels) |level, *lv| {
             const leaves = try a.alloc(Value, level.len);
@@ -127,8 +145,6 @@ pub fn pointerRecord(a: Allocator, b: beef.Beef, checked: []const Checked) !Valu
         }
         v.* = .{ .map = try a.dupe(cbor.Entry, &.{
             .{ .key = "height", .value = .{ .uint = p.block_height } },
-            .{ .key = "block", .value = if (ck.block) |c| .{ .cid = c } else .null },
-            .{ .key = "proves", .value = .{ .array = proves } },
             .{ .key = "root", .value = .{ .cid = try a.dupe(u8, &merkle.nodeCid(ck.root)) } },
             .{ .key = "levels", .value = .{ .array = levels } },
         }) };
@@ -186,7 +202,12 @@ pub fn beefOf(a: Allocator, blocks: Blocks, record: []const u8) ![]u8 {
 /// envelope, or a Subject BEEF over a V1 record.
 pub fn wireOf(a: Allocator, blocks: Blocks, env: Value) ![]u8 {
     const e = envelopeOf(env) orelse return error.NotARecord;
-    const rec = try cbor.decode(a, try getBlock(a, blocks, e.beef));
+    return wireWith(a, blocks, e, try cbor.decode(a, try getBlock(a, blocks, e.beef)));
+}
+
+/// The wire bytes of envelope `e` over the pointer record `rec` (a value): the envelope's prefix, then
+/// the BEEF the record stands for.
+fn wireWith(a: Allocator, blocks: Blocks, e: Envelope, rec: Value) ![]u8 {
     if (e.form == .beef) return encode(a, blocks, rec);
     if (e.form == .subject and rec.getUint("version") != 2) return error.NotARecord;
     var out: std.ArrayList(u8) = .empty;
@@ -264,19 +285,6 @@ pub fn subjectOf(e: Envelope, rec: Value) ?[32]u8 {
     return store_mod.bitcoinHash(txs[txs.len - 1].cid);
 }
 
-/// Per transaction (the record's order), the index of the BUMP that proves it (the check found it
-/// against our header), or null: it entered unproven.
-pub fn provenBy(a: Allocator, rec: Value) ![]?usize {
-    const txs = rec.getArray("txs") orelse return error.NotARecord;
-    const out = try a.alloc(?usize, txs.len);
-    @memset(out, null);
-    for (rec.getArray("bumps") orelse &.{}, 0..) |b, i| for (b.getArray("proves") orelse &.{}) |k| {
-        if (k != .uint or k.uint >= txs.len) return error.NotARecord;
-        out[@intCast(k.uint)] = i;
-    };
-    return out;
-}
-
 /// The bytes a value's envelopes stand for, put back (the lossless rule's other half): each envelope
 /// whose pointer record is named in `pointers` replaced by the bytes it and its record give
 /// (`wireOf`).
@@ -298,3 +306,233 @@ pub fn restore(a: Allocator, blocks: Blocks, v: Value, pointers: []const []const
         else => return v,
     }
 }
+
+// ---------------------------------------------------------------- the BEEF object and its two conversions
+
+/// A block: its CID and its bytes.
+pub const Block = struct { cid: []const u8, bytes: []const u8 };
+
+/// A refusal of bytes that are not a BEEF, or of a BEEF the shape cannot hold: {status, code, reason}.
+pub const Refusal = struct { status: u16, code: []const u8, reason: []const u8 };
+
+/// `take`'s refusal of bytes that start with no BEEF pattern.
+pub const NOT_A_BEEF_BODY = "the body is not a BEEF (kernel.beef takes a request whose whole body is a BEEF)";
+/// `take`'s refusal of bytes that start with a BEEF pattern and do not decode.
+pub const INVALID_BEEF = "InvalidBeef: a BEEF that does not decode (it starts with a BEEF pattern)";
+/// A BEEF with no transaction: it names no subject (its `txid`).
+pub const NO_TRANSACTION = "the BEEF carries no transaction";
+/// `take`'s refusal of a BEEF its stored form does not give back byte for byte.
+pub const NOT_CANONICAL = "NotCanonical: the BEEF is not in its canonical encoding (a varint not minimal, or BUMP flags beyond BRC-74's two bits): the sender re-encodes it";
+
+/// A BEEF's stored form: the envelope (the value where its bytes were), its pointer record's CID, and
+/// the blocks they link — each transaction carried, the merkle nodes every BUMP reveals, the pointer
+/// record — each once.
+pub const Stored = struct { envelope: Value, pointer: []const u8, blocks: []const Block };
+
+pub const StoredOut = union(enum) { ok: Stored, refused: Refusal };
+
+fn refusedAs(comptime T: type, a: Allocator, comptime f: []const u8, args: anytype) !T {
+    return .{ .refused = .{ .status = 400, .code = "ERR_BEEF", .reason = try std.fmt.allocPrint(a, f, args) } };
+}
+
+/// THE STORED FORM of a parsed BEEF (the shape above), a function of its bytes alone: no chain read.
+/// Refused: a BEEF with no transaction (no subject), a BUMP whose nodes do not make one tree.
+pub fn storedOf(a: Allocator, b: beef.Beef) !StoredOut {
+    const subject = b.subject() orelse return refusedAs(StoredOut, a, NO_TRANSACTION, .{});
+    var blocks: std.ArrayList(Block) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    const Put = struct {
+        fn put(al: Allocator, l: *std.ArrayList(Block), s: *std.StringHashMapUnmanaged(void), cid: []const u8, bytes: []const u8) !void {
+            if ((try s.getOrPut(al, cid)).found_existing) return;
+            try l.append(al, .{ .cid = cid, .bytes = bytes });
+        }
+    };
+    for (b.entries) |e| if (e.raw) |raw| try Put.put(a, &blocks, &seen, try a.dupe(u8, &store_mod.hashCid(.tx, e.txid)), raw);
+    const checked = try a.alloc(Checked, b.bumps.len);
+    for (b.bumps, checked, 0..) |p, *c, i| {
+        const rev = merkle.reveal(a, p) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return refusedAs(StoredOut, a, "BUMP {d} (height {d}): malformed, or its nodes conflict", .{ i, p.block_height }),
+        };
+        c.* = .{ .root = rev.root };
+        for (rev.nodes) |n| try Put.put(a, &blocks, &seen, try a.dupe(u8, &merkle.nodeCid(n.hash)), try a.dupe(u8, &n.bytes));
+    }
+    const rec_bytes = try cbor.encode(a, try pointerRecord(a, b, checked));
+    const pointer = try a.dupe(u8, &cbor.cidOf(rec_bytes));
+    try Put.put(a, &blocks, &seen, pointer, rec_bytes);
+    return .{ .ok = .{ .envelope = try envelope(a, b, pointer, subject), .pointer = pointer, .blocks = blocks.items } };
+}
+
+/// Blocks as a getter.
+pub const BlockList = struct {
+    blocks: []const Block,
+    fn get(ptr: *anyopaque, _: Allocator, cid: []const u8) anyerror!?[]const u8 {
+        const s: *BlockList = @ptrCast(@alignCast(ptr));
+        for (s.blocks) |x| if (std.mem.eql(u8, x.cid, cid)) return x.bytes;
+        return null;
+    }
+    pub fn getter(s: *BlockList) Blocks {
+        return .{ .ptr = s, .getFn = get };
+    }
+};
+
+pub const Taken = union(enum) { ok: struct { beef: beef.Beef, stored: Stored }, refused: Refusal };
+
+/// THE BEEF TYPE'S MAP: a BEEF's wire bytes taken apart into its stored form (`storedOf`), pure.
+/// Refused (400 ERR_BEEF): bytes that start with no BEEF pattern (NOT_A_BEEF_BODY) or do not decode
+/// (INVALID_BEEF); a BEEF the shape cannot hold (`storedOf`'s); a BEEF the stored form does not give
+/// back byte for byte (NOT_CANONICAL).
+pub fn take(a: Allocator, bytes: []const u8) !Taken {
+    if (beef.recognize(bytes) == null) return refusedAs(Taken, a, NOT_A_BEEF_BODY, .{});
+    const b = beef.parse(a, bytes) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refusedAs(Taken, a, INVALID_BEEF, .{}),
+    };
+    const s = switch (try storedOf(a, b)) {
+        .refused => |r| return .{ .refused = r },
+        .ok => |x| x,
+    };
+    var bl = BlockList{ .blocks = s.blocks };
+    const back = wireOf(a, bl.getter(), s.envelope) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refusedAs(Taken, a, "NotCanonical: the BEEF does not come back from its record ({s})", .{@errorName(e)}),
+    };
+    if (!std.mem.eql(u8, back, bytes)) return refusedAs(Taken, a, NOT_CANONICAL, .{});
+    return .{ .ok = .{ .beef = b, .stored = s } };
+}
+
+/// THE BEEF OBJECT a stored form stands for (the BEEF type's hydrate): the envelope's fields and its
+/// pointer record's, each transaction resolved to its bytes from `blocks` (a txid-only entry stays its
+/// link). error.NotARecord: `env` is not an envelope over a pointer record; a block not held:
+/// error.NotFound.
+pub fn objectOf(a: Allocator, blocks: Blocks, env: Value) !Value {
+    const e = envelopeOf(env) orelse return error.NotARecord;
+    const txid = env.getText("txid") orelse return error.NotARecord;
+    const rec = try cbor.decode(a, try getBlock(a, blocks, e.beef));
+    if (!isRecord(rec)) return error.NotARecord;
+    const version = rec.getUint("version") orelse return error.NotARecord;
+    const txs = rec.getArray("txs") orelse return error.NotARecord;
+    const marks = rec.getArray("marks") orelse return error.NotARecord;
+    const bumps = rec.getArray("bumps") orelse return error.NotARecord;
+    if (marks.len != txs.len) return error.NotARecord;
+    const out_txs = try a.alloc(Value, txs.len);
+    for (txs, marks, out_txs) |t, m, *o| {
+        if (t != .cid) return error.NotARecord;
+        o.* = if (m == .text) t else .{ .bytes = try getBlock(a, blocks, t.cid) };
+    }
+    const out_bumps = try a.alloc(Value, bumps.len);
+    for (bumps, out_bumps) |b, *o| o.* = .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "height", .value = b.get("height") orelse return error.NotARecord },
+        .{ .key = "levels", .value = b.get("levels") orelse return error.NotARecord },
+    }) };
+    var es: std.ArrayList(cbor.Entry) = .empty;
+    try es.appendSlice(a, &.{
+        .{ .key = "form", .value = .{ .text = @tagName(e.form) } },
+        .{ .key = "txid", .value = .{ .text = txid } },
+        .{ .key = "version", .value = .{ .uint = version } },
+        .{ .key = "txs", .value = .{ .array = out_txs } },
+        .{ .key = "marks", .value = .{ .array = marks } },
+        .{ .key = "bumps", .value = .{ .array = out_bumps } },
+    });
+    if (env.get("subject")) |s| try es.append(a, .{ .key = "subject", .value = s });
+    if (env.get("vout")) |v| try es.append(a, .{ .key = "vout", .value = v });
+    return .{ .map = es.items };
+}
+
+/// The wire bytes a BEEF object stands for — the bytes it was made from: its envelope's prefix, then
+/// the BEEF. error.NotAnObject: not a BEEF object.
+pub fn wireOfObject(a: Allocator, obj: Value) ![]u8 {
+    if (obj != .map) return error.NotAnObject;
+    const form = std.meta.stringToEnum(beef.Form, obj.getText("form") orelse return error.NotAnObject) orelse return error.NotAnObject;
+    var e = Envelope{ .form = form, .beef = "" };
+    if (form != .beef) e.subject = store_mod.bitcoinHash(obj.getCid("subject") orelse return error.NotAnObject) orelse return error.NotAnObject;
+    if (form == .outpoint) e.vout = std.math.cast(u32, obj.getUint("vout") orelse return error.NotAnObject) orelse return error.NotAnObject;
+    const txs = obj.getArray("txs") orelse return error.NotAnObject;
+    var blocks: std.ArrayList(Block) = .empty;
+    const links = try a.alloc(Value, txs.len);
+    for (txs, links) |t, *l| switch (t) {
+        .bytes => |raw| {
+            const c = try a.dupe(u8, &store_mod.hashCid(.tx, beef.txidOf(raw)));
+            try blocks.append(a, .{ .cid = c, .bytes = raw });
+            l.* = .{ .cid = c };
+        },
+        .cid => l.* = t,
+        else => return error.NotAnObject,
+    };
+    const rec: Value = .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "kind", .value = .{ .text = "beef" } },
+        .{ .key = "version", .value = obj.get("version") orelse return error.NotAnObject },
+        .{ .key = "txs", .value = .{ .array = links } },
+        .{ .key = "marks", .value = obj.get("marks") orelse return error.NotAnObject },
+        .{ .key = "bumps", .value = obj.get("bumps") orelse return error.NotAnObject },
+    }) };
+    var bl = BlockList{ .blocks = blocks.items };
+    return wireWith(a, bl.getter(), e, rec) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.NotAnObject,
+    };
+}
+
+/// A BEEF object parsed (`beef.parse` over `wireOfObject`), its `txid` its subject's.
+/// error.NotAnObject: not a BEEF object.
+pub fn parseObject(a: Allocator, obj: Value) !beef.Beef {
+    const b = beef.parse(a, try wireOfObject(a, obj)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.NotAnObject,
+    };
+    const subject = b.subject() orelse return error.NotAnObject;
+    if (!std.mem.eql(u8, obj.getText("txid") orelse "", try txidHex(a, subject))) return error.NotAnObject;
+    return b;
+}
+
+/// THE BEEF OBJECT, the one Zig type an app's code uses for it: its value (the shape above, a chain
+/// dag-cbor value). It crosses to the kernel, and to the SDK's `submit`, as its dag-cbor (`encode`).
+pub const Object = struct {
+    value: Value,
+
+    pub const Out = union(enum) { ok: Object, refused: Refusal };
+
+    /// The object a BEEF's wire bytes stand for (`take`, then `objectOf` over the stored form): what a
+    /// row of the BEEF type is handed for those bytes. Refused: `take`'s refusal.
+    pub fn fromWire(a: Allocator, bytes: []const u8) !Out {
+        const t = switch (try take(a, bytes)) {
+            .refused => |r| return .{ .refused = r },
+            .ok => |x| x,
+        };
+        return .{ .ok = try fromStored(a, t.stored) };
+    }
+
+    /// The object a stored form stands for, from its own blocks (`objectOf`).
+    pub fn fromStored(a: Allocator, s: Stored) !Object {
+        var bl = BlockList{ .blocks = s.blocks };
+        return .{ .value = try objectOf(a, bl.getter(), s.envelope) };
+    }
+
+    /// The object from its dag-cbor (as a row's handler is handed it). error.NotAnObject: not a BEEF
+    /// object.
+    pub fn decode(a: Allocator, bytes: []const u8) !Object {
+        const v = cbor.decode(a, bytes) catch return error.NotAnObject;
+        _ = try parseObject(a, v);
+        return .{ .value = v };
+    }
+
+    /// Its dag-cbor (canonical): how it crosses to the kernel.
+    pub fn encode(o: Object, a: Allocator) ![]u8 {
+        return cbor.encode(a, o.value);
+    }
+
+    /// The wire bytes it stands for, exactly (`wireOfObject`).
+    pub fn wire(o: Object, a: Allocator) ![]u8 {
+        return wireOfObject(a, o.value);
+    }
+
+    /// The BEEF parsed (`parseObject`).
+    pub fn parse(o: Object, a: Allocator) !beef.Beef {
+        return parseObject(a, o.value);
+    }
+
+    /// The subject's txid (internal order).
+    pub fn txid(o: Object, a: Allocator) ![32]u8 {
+        return (try o.parse(a)).subject().?;
+    }
+};

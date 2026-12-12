@@ -388,10 +388,10 @@ test "pointerOf: every BUMP checked against our chain, each block named once, th
     const wire = try v1Of(a, try bump170(a, txid), tx);
 
     // No chain state: refused, saying so.
-    try std.testing.expect(contains(refusalOf(try module.pointerOf(a, h.reader(), wire)).?.reason, "chain state"));
+    try std.testing.expect(contains(refusalOf(try test_host.checkBytes(a, h.reader(), wire)).?.reason, "chain state"));
 
     try mainState(a, &h, 170, header);
-    const pass = (try module.pointerOf(a, h.reader(), wire)).pass;
+    const pass = (try test_host.checkBytes(a, h.reader(), wire)).pass;
     try std.testing.expectEqualSlices(u8, &txid, &pass.txid);
     // The envelope goes where the bytes were, linking the pointer record, not the bytes.
     const body = pass.envelope;
@@ -404,11 +404,12 @@ test "pointerOf: every BUMP checked against our chain, each block named once, th
     var both = Both{ .h = &h, .extra = pass.blocks };
     const rec = try cbor.decode(a, (try both.getter().get(a, pass.pointer)).?);
     try std.testing.expect(lib.record.isRecord(rec));
-    // The transaction is its bitcoin-tx block (CID = txid); the BUMP's node is named; the header
-    // checked is linked; the BUMP is inline, every hash a link; no raw block anywhere.
+    // The transaction is its bitcoin-tx block (CID = txid); the BUMP's node is named; the BUMP is
+    // inline, every hash a link; no raw block anywhere. The record is the bytes' alone: no header, no
+    // proving set (what the chain finds is its facts).
     try std.testing.expectEqualSlices(u8, tx, (try both.getter().get(a, &store.hashCid(.tx, txid))).?);
     const b0 = rec.getArray("bumps").?[0];
-    try std.testing.expectEqualSlices(u8, &store.bitcoinCid(.block, header), b0.getCid("block").?);
+    try std.testing.expect(b0.get("block") == null and b0.get("proves") == null);
     try std.testing.expect((try both.getter().get(a, &store.hashCid(.tx, header[36..68].*))) != null);
     try std.testing.expectEqualSlices(u8, &lib.merkle.nodeCid(header[36..68].*), b0.getCid("root").?);
     const level0 = b0.getArray("levels").?[0].array;
@@ -427,15 +428,49 @@ test "pointerOf: every BUMP checked against our chain, each block named once, th
     // A BUMP whose sibling is changed: its root is not the header's — RootMismatch, nothing named.
     const bad_wire = try a.dupe(u8, wire);
     bad_wire[5 + 5] ^= 0xff;
-    try expectRefused(refusalOf(try module.pointerOf(a, h.reader(), bad_wire)), "RootMismatch");
+    try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), bad_wire)), "RootMismatch");
     // A BUMP at a height our chain has no header for: refused.
     const hi = try a.dupe(u8, wire);
     hi[5] = 0xab;
-    try expectRefused(refusalOf(try module.pointerOf(a, h.reader(), hi)), "UnknownHeader");
+    try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), hi)), "UnknownHeader");
     // Bytes that are not a BEEF: refused; a BEEF anywhere inside them is not looked for.
-    try std.testing.expectEqualStrings(module.NOT_A_BEEF, refusalOf(try module.pointerOf(a, h.reader(), "{\"not\": \"beef\"}")).?.reason);
+    try std.testing.expectEqualStrings(lib.record.NOT_A_BEEF_BODY, refusalOf(try test_host.checkBytes(a, h.reader(), "{\"not\": \"beef\"}")).?.reason);
     const deep = try cbor.encode(a, .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "args", .value = .{ .array = try a.dupe(Value, &.{.{ .bytes = wire }}) } }}) });
-    try std.testing.expectEqualStrings(module.NOT_A_BEEF, refusalOf(try module.pointerOf(a, h.reader(), deep)).?.reason);
+    try std.testing.expectEqualStrings(lib.record.NOT_A_BEEF_BODY, refusalOf(try test_host.checkBytes(a, h.reader(), deep)).?.reason);
+}
+
+test "pointerOf: on the BEEF object — the chain arrives at the same stored form as the BEEF type's map (one envelope, one pointer record, the same blocks); a value that is not a BEEF object refused ERR_BEEF" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var h = Host.init(a);
+    try mainState(a, &h, 170, try unhex(a, header170));
+    const tx = try unhex(a, tx170);
+    const wire = try v1Of(a, try bump170(a, beef.txidOf(tx)), tx);
+    const taken = (try lib.record.take(a, wire)).ok.stored;
+    const obj = try test_host.objectOfBytes(a, taken);
+    const pass = (try module.pointerOf(a, h.reader(), obj)).pass;
+    try std.testing.expectEqualSlices(u8, taken.pointer, pass.pointer);
+    try std.testing.expectEqualSlices(u8, try cbor.encode(a, taken.envelope), try cbor.encode(a, pass.envelope));
+    try std.testing.expectEqual(taken.blocks.len, pass.blocks.len);
+    for (taken.blocks, pass.blocks) |x, y| {
+        try std.testing.expectEqualSlices(u8, x.cid, y.cid);
+        try std.testing.expectEqualSlices(u8, x.bytes, y.bytes);
+    }
+    // The envelope's txid is the pass's (display order).
+    try std.testing.expectEqualStrings(&hdr.toHex(pass.txid), pass.envelope.getText("txid").?);
+    // Not a BEEF object: bytes, a map that is not one, an object whose txid is not its subject's.
+    for ([_]Value{ .{ .bytes = wire }, .{ .map = &.{} }, .{ .text = "beef" } }) |v| {
+        const r = refusalOf(try module.pointerOf(a, h.reader(), v)).?;
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expectEqualStrings("ERR_BEEF", r.code);
+        try std.testing.expectEqualStrings(module.NOT_A_BEEF_OBJECT, r.reason);
+    }
+    const wrong = try a.dupe(cbor.Entry, obj.map);
+    for (wrong) |*e| if (std.mem.eql(u8, e.key, "txid")) {
+        e.value = .{ .text = "00" ** 32 };
+    };
+    try std.testing.expectEqualStrings(module.NOT_A_BEEF_OBJECT, refusalOf(try module.pointerOf(a, h.reader(), .{ .map = wrong })).?.reason);
 }
 
 /// The transaction at height 170 as two BEEFs over one V2 BEEF: Atomic BEEF and BRC-233 Subject.
@@ -464,7 +499,7 @@ test "pointerOf: dag-cbor bytes holding BEEFs in their top-level fields are refu
         .{ .key = "subject", .value = .{ .bytes = f.subject } },
         .{ .key = "note", .value = .{ .text = "kept" } },
     }) });
-    try std.testing.expectEqualStrings(module.NOT_A_BEEF, refusalOf(try module.pointerOf(a, h.reader(), body)).?.reason);
+    try std.testing.expectEqualStrings(lib.record.NOT_A_BEEF_BODY, refusalOf(try test_host.checkBytes(a, h.reader(), body)).?.reason);
 }
 
 test "pointerOf: Atomic BEEF and BRC-233 Subject — the envelope names its form and subject, the blocks and pointer record; the bytes back; not a BEEF refused" {
@@ -475,7 +510,7 @@ test "pointerOf: Atomic BEEF and BRC-233 Subject — the envelope names its form
     try mainState(a, &h, 170, try unhex(a, header170));
     const f = try forms(a);
     for ([_][]const u8{ f.atomic, f.subject }, [_][]const u8{ "atomic", "subject" }) |bytes, form| {
-        const p = (try module.pointerOf(a, h.reader(), bytes)).pass;
+        const p = (try test_host.checkBytes(a, h.reader(), bytes)).pass;
         try std.testing.expectEqualStrings(form, p.envelope.getText("form").?);
         try std.testing.expectEqualSlices(u8, &store.hashCid(.tx, f.txid), p.envelope.getCid("subject").?);
         try std.testing.expect(!h.blocks.contains(p.pointer));
@@ -483,11 +518,11 @@ test "pointerOf: Atomic BEEF and BRC-233 Subject — the envelope names its form
         try std.testing.expectEqualSlices(u8, bytes, (try lib.record.restore(a, both.getter(), p.envelope, &.{p.pointer})).bytes);
     }
     // Atomic and Subject over one BEEF: one pointer record.
-    try std.testing.expectEqualSlices(u8, (try module.pointerOf(a, h.reader(), f.atomic)).pass.pointer, (try module.pointerOf(a, h.reader(), f.subject)).pass.pointer);
+    try std.testing.expectEqualSlices(u8, (try test_host.checkBytes(a, h.reader(), f.atomic)).pass.pointer, (try test_host.checkBytes(a, h.reader(), f.subject)).pass.pointer);
     // Bytes that are not a BEEF; and no chain state: refused.
-    try std.testing.expectEqualStrings(module.NOT_A_BEEF, refusalOf(try module.pointerOf(a, h.reader(), "not a beef")).?.reason);
+    try std.testing.expectEqualStrings(lib.record.NOT_A_BEEF_BODY, refusalOf(try test_host.checkBytes(a, h.reader(), "not a beef")).?.reason);
     var empty = Host.init(a);
-    try std.testing.expect(contains(refusalOf(try module.pointerOf(a, empty.reader(), f.atomic)).?.reason, "chain state"));
+    try std.testing.expect(contains(refusalOf(try test_host.checkBytes(a, empty.reader(), f.atomic)).?.reason, "chain state"));
 }
 
 /// A transaction: one input (`prev`:`vout`, an empty unlocking script), outputs of 1000 sat each with
@@ -525,7 +560,7 @@ test "pointerOf: the BEEF proven, always (#121) — an unproven child of a prove
     // The child spends output 0; unmined.
     const child = try txOf(a, ptxid, 0, &.{&.{0x51}});
     const v1 = try std.mem.concat(a, u8, &.{ &.{ 1, 0, 0xbe, 0xef, 1 }, bump, &.{2}, parent, &.{ 1, 0 }, child, &.{0} });
-    const pass = (try module.pointerOf(a, h.reader(), v1)).pass;
+    const pass = (try test_host.checkBytes(a, h.reader(), v1)).pass;
     var both = Both{ .h = &h, .extra = pass.blocks };
     const rec = try cbor.decode(a, (try both.getter().get(a, pass.pointer)).?);
     // marks [0, null]; the BUMP proves the parent only.
@@ -533,10 +568,21 @@ test "pointerOf: the BEEF proven, always (#121) — an unproven child of a prove
     try std.testing.expectEqual(@as(u64, 0), marks[0].uint);
     try std.testing.expect(marks[1] == .null);
     const b0 = rec.getArray("bumps").?[0];
-    const proves = b0.getArray("proves").?;
-    try std.testing.expectEqual(@as(usize, 1), proves.len);
-    try std.testing.expectEqual(@as(u64, 0), proves[0].uint);
-    try std.testing.expectEqualSlices(u8, &store.bitcoinCid(.block, header), b0.getCid("block").?);
+    try std.testing.expect(b0.get("block") == null and b0.get("proves") == null);
+    // The chain's facts state what the record no longer does: the recording proves the parent under
+    // our header's root (its proof fact), and not the child.
+    const part = switch (try module.recordBeef(a, h.reader(), pass.pointer, both.getter())) {
+        .ok => |x| x.part,
+        .refused => return error.TestUnexpectedResult,
+    };
+    const root = header[36..68].*;
+    var parent_proof = false;
+    var child_proof = false;
+    for (part.writes) |wr| {
+        if (std.mem.eql(u8, wr.name, try facts.proofName(a, root, ptxid))) parent_proof = true;
+        if (std.mem.eql(u8, wr.name, try facts.proofName(a, root, beef.txidOf(child)))) child_proof = true;
+    }
+    try std.testing.expect(parent_proof and !child_proof);
     try std.testing.expect((try both.getter().get(a, &store.hashCid(.tx, beef.txidOf(child)))) != null);
     try std.testing.expectEqualSlices(u8, v1, (try lib.record.restore(a, both.getter(), pass.envelope, &.{pass.pointer})).bytes);
     // Its scripts were run here: the child.
@@ -546,12 +592,12 @@ test "pointerOf: the BEEF proven, always (#121) — an unproven child of a prove
     // Another child, alone: no BUMP, its parent not in the BEEF — MissingInput.
     const lone = try txOf(a, ptxid, 0, &.{&.{ 0x51, 0x51 }});
     const ltxid = beef.txidOf(lone);
-    try expectRefused(refusalOf(try module.pointerOf(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &ltxid, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, lone, &.{0} }))), "MissingInput");
+    try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &ltxid, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, lone, &.{0} }))), "MissingInput");
     // The parent as a txid-only entry (V2): UnknownTxidOnly.
-    try expectRefused(refusalOf(try module.pointerOf(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 2, 0, 0xbe, 0xef, 0, 2, 2 }, &ptxid, &.{0}, lone }))), "UnknownTxidOnly");
+    try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 2, 0, 0xbe, 0xef, 0, 2, 2 }, &ptxid, &.{0}, lone }))), "UnknownTxidOnly");
     // A child spending output 1 (OP_FALSE): ScriptFailed.
     const fails = try txOf(a, ptxid, 1, &.{&.{0x51}});
-    try expectRefused(refusalOf(try module.pointerOf(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 1, 0, 0xbe, 0xef, 1 }, bump, &.{2}, parent, &.{ 1, 0 }, fails, &.{0} }))), "ScriptFailed");
+    try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 1, 0, 0xbe, 0xef, 1 }, bump, &.{2}, parent, &.{ 1, 0 }, fails, &.{0} }))), "ScriptFailed");
 }
 
 test "pointerOf: a BEEF may name a transaction held here by txid alone (2026-11-07) — held passes; unknown or dead is refused" {
@@ -578,7 +624,7 @@ test "pointerOf: a BEEF may name a transaction held here by txid alone (2026-11-
     }.f;
     const passes = struct {
         fn f(al: Allocator, hh: *Host, bytes: []const u8) !module.Pass {
-            const p = switch (try module.pointerOf(al, hh.reader(), bytes)) {
+            const p = switch (try test_host.checkBytes(al, hh.reader(), bytes)) {
                 .pass => |x| x,
                 .refused => |r| {
                     std.debug.print("refused: {s}\n", .{r.reason});
@@ -607,13 +653,13 @@ test "pointerOf: a BEEF may name a transaction held here by txid alone (2026-11-
 
     // A txid-only entry for a transaction not held: UnknownTxidOnly; for a held, dead one too.
     const c4 = try txOf(a, beef.txidOf(stranger), 0, &.{&.{ 0x51, 0x54 }});
-    try expectRefused(refusalOf(try module.pointerOf(a, h.reader(), try v2With(a, stranger, c4))), "UnknownTxidOnly");
-    try expectRefused(refusalOf(try module.pointerOf(a, h.reader(), try v2With(a, dropped, try txOf(a, beef.txidOf(dropped), 0, &.{&.{ 0x51, 0x55 }})))), "UnknownTxidOnly");
+    try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), try v2With(a, stranger, c4))), "UnknownTxidOnly");
+    try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), try v2With(a, dropped, try txOf(a, beef.txidOf(dropped), 0, &.{&.{ 0x51, 0x55 }})))), "UnknownTxidOnly");
     // A txid-only entry nothing spends, for a stranger, beside a child of a held one: UnknownTxidOnly.
-    try expectRefused(refusalOf(try module.pointerOf(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 2, 0, 0xbe, 0xef, 0, 2, 2 }, &beef.txidOf(stranger), &.{0}, c3 }))), "UnknownTxidOnly");
+    try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 2, 0, 0xbe, 0xef, 0, 2, 2 }, &beef.txidOf(stranger), &.{0}, c3 }))), "UnknownTxidOnly");
     // A raw child of a stranger with no parent: MissingInput, a 409 (not held here).
     const c4id = beef.txidOf(c4);
-    const r = refusalOf(try module.pointerOf(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &c4id, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, c4, &.{0} })));
+    const r = refusalOf(try test_host.checkBytes(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &c4id, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, c4, &.{0} })));
     try expectRefused(r, "MissingInput");
     try std.testing.expectEqual(@as(u16, 409), r.?.status);
     try std.testing.expectEqualStrings("ERR_HELD", r.?.code);
@@ -631,13 +677,13 @@ test "pointerOf: a BUMP level written out of offset order passes and comes back 
     // The BUMP's two leaves written offset 1 first: passes, restored exactly.
     const swapped = try std.mem.concat(a, u8, &.{ &.{ 0xaa, 1, 2, 1, 2 }, &txid, &.{ 0, 0 }, cb });
     const wire = try v1Of(a, swapped, tx);
-    const p = try passOf(try module.pointerOf(a, h.reader(), wire));
+    const p = try passOf(try test_host.checkBytes(a, h.reader(), wire));
     var both = Both{ .h = &h, .extra = p.blocks };
     try std.testing.expectEqualSlices(u8, wire, (try lib.record.restore(a, both.getter(), p.envelope, &.{p.pointer})).bytes);
 
     const notCanonical = struct {
         fn f(al: Allocator, hh: *Host, bytes: []const u8) !void {
-            const r = refusalOf(try module.pointerOf(al, hh.reader(), bytes)) orelse return error.TestExpectedRefusal;
+            const r = refusalOf(try test_host.checkBytes(al, hh.reader(), bytes)) orelse return error.TestExpectedRefusal;
             try std.testing.expectEqual(@as(u16, 400), r.status);
             try std.testing.expectEqualStrings("ERR_BEEF", r.code);
             try expectRefused(r, "NotCanonical");
@@ -656,8 +702,8 @@ test "pointerOf: a BUMP level written out of offset order passes and comes back 
     // A flags byte with a bit beyond BRC-74's two.
     try notCanonical(a, &h, try v1Of(a, try std.mem.concat(a, u8, &.{ &.{ 0xaa, 1, 2, 0, 4 }, cb, &.{ 1, 2 }, &txid }), tx));
     // Each canonical form of the same passes.
-    _ = try passOf(try module.pointerOf(a, h.reader(), try v1Of(a, bump, tx)));
-    _ = try passOf(try module.pointerOf(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 2, 0, 0xbe, 0xef, 1 }, bump, &.{ 1, 1, 0 }, tx })));
+    _ = try passOf(try test_host.checkBytes(a, h.reader(), try v1Of(a, bump, tx)));
+    _ = try passOf(try test_host.checkBytes(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 2, 0, 0xbe, 0xef, 1 }, bump, &.{ 1, 1, 0 }, tx })));
 }
 
 /// go-sdk transaction/beef_test.go TestBeefVerify (:1401-1409): BEEFs from mainnet and testnet whose
@@ -718,10 +764,10 @@ test "pointerOf: go-sdk's real BEEFs with a BUMP level out of offset order pass,
         }
         try std.testing.expect(unsorted);
         try tipAt(a, &h, top);
-        const p = try passOf(try module.pointerOf(a, h.reader(), bytes));
+        const p = try passOf(try test_host.checkBytes(a, h.reader(), bytes));
         var both = Both{ .h = &h, .extra = p.blocks };
         try std.testing.expectEqualSlices(u8, bytes, (try lib.record.restore(a, both.getter(), p.envelope, &.{p.pointer})).bytes);
-        const s = try passOf(try module.pointerOf(a, h.reader(), try sortedForm(a, bytes)));
+        const s = try passOf(try test_host.checkBytes(a, h.reader(), try sortedForm(a, bytes)));
         const x = try nodeSet(a, p);
         const y = try nodeSet(a, s);
         try std.testing.expect(x.len > 0);
@@ -1295,20 +1341,20 @@ test "checkBeef: the check and its recording in one call — the same part as th
     const m = try minedFund(&w, 0xd, 1);
     const x = try spend(a, m.tx, &.{0}, 0xd1);
     const bytes = try beefV2(a, x.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = x } });
-    const got = (try module.checkBeef(a, w.h.reader(), bytes)).pass;
+    const got = (try module.checkBeef(a, w.h.reader(), try test_host.objectOfWire(a, bytes))).pass;
     try std.testing.expectEqualSlices(u8, &x.txid, &got.pass.txid);
     try expectSamePart(try recordOf(&w, try passOf(try w.h.check(a, bytes))), got.part);
     try std.testing.expectEqualStrings("pending", got.status);
     try std.testing.expectEqual(@as(u64, 1), got.version);
     try w.h.commit(got.part);
     try w.expectWord("pending", x);
-    const again = (try module.checkBeef(a, w.h.reader(), bytes)).pass;
+    const again = (try module.checkBeef(a, w.h.reader(), try test_host.objectOfWire(a, bytes))).pass;
     try std.testing.expectEqual(@as(usize, 0), again.part.writes.len);
     try std.testing.expectEqualStrings("pending", again.status);
     try std.testing.expectEqual(@as(u64, 1), again.version);
     // A second spend of the same output: the check's refusal, as it is.
     const y = try spend(a, m.tx, &.{0}, 0xd2);
-    const r = (try module.checkBeef(a, w.h.reader(), try beefV2(a, y.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = y } }))).refused;
+    const r = (try module.checkBeef(a, w.h.reader(), try test_host.objectOfWire(a, try beefV2(a, y.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = y } })))).refused;
     try std.testing.expectEqualStrings("ERR_SPENT", r.code);
 }
 

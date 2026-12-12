@@ -12,6 +12,7 @@ const hdr = lib.header;
 const facts = lib.facts;
 const read = lib.read;
 const module = lib.module;
+const record = lib.record;
 const Allocator = std.mem.Allocator;
 
 pub const Host = struct {
@@ -203,9 +204,9 @@ pub const Host = struct {
         return out;
     }
 
-    /// The check an instance's CHECK runs on a BEEF's bytes.
+    /// What a BEEF's bytes come to where they enter and at the chain's check (`checkBytes`).
     pub fn check(h: *Host, a: Allocator, bytes: []const u8) !module.Pointed {
-        return module.pointerOf(a, h.reader(), bytes);
+        return checkBytes(a, h.reader(), bytes);
     }
 
     /// What an instance's commit of a BEEF comes to: the check (its blocks the instance's), then the
@@ -264,3 +265,29 @@ pub const Inst = struct {
         return .{ .ptr = s, .getFn = get };
     }
 };
+
+/// A BEEF's bytes as they enter and reach the chain: the BEEF type's map (record.take: its refusal as
+/// a refusal), the object it hands (record.objectOf over the stored form), then the chain's check of
+/// that object (module.pointerOf).
+pub fn checkBytes(a: Allocator, r: read.Reader, bytes: []const u8) !module.Pointed {
+    const t = switch (try record.take(a, bytes)) {
+        .refused => |x| return .{ .refused = x },
+        .ok => |x| x,
+    };
+    return module.pointerOf(a, r, try objectOfBytes(a, t.stored));
+}
+
+/// The BEEF object a stored form stands for (record.objectOf over its own blocks).
+pub fn objectOfBytes(a: Allocator, s: record.Stored) !lib.cbor.Value {
+    var bl = record.BlockList{ .blocks = s.blocks };
+    return record.objectOf(a, bl.getter(), s.envelope);
+}
+
+/// The BEEF object for a BEEF's bytes (record.take, then record.objectOf); error.Refused when the
+/// BEEF type refuses them.
+pub fn objectOfWire(a: Allocator, bytes: []const u8) !lib.cbor.Value {
+    return switch (try record.take(a, bytes)) {
+        .refused => error.Refused,
+        .ok => |x| objectOfBytes(a, x.stored),
+    };
+}

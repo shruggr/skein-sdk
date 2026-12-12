@@ -13,13 +13,13 @@
 //!             the taken ones
 //!   proof     a merkle path for a held transaction: its nodes, proof and proven facts per covered
 //!             leaf, and when the root is our header's, mined and the cascade
-//!   pointerOf a BEEF's bytes proven, taken apart into blocks and its pointer record, the envelope
-//!             where the bytes were; nothing written (the request's shape is the kernel's kernel.beef)
-//!   record    the recording of a pointer record pointerOf made: the chain part (fresh transactions,
+//!   pointerOf a BEEF object (record.zig) proven against the chain, and its stored form (the one shape:
+//!             record.storedOf, the same blocks the BEEF type made where it entered); nothing written
+//!   record    the recording of the pointer record pointerOf stored: the chain part (fresh transactions,
 //!             spends, outputs, proofs, statuses, the cascade)
 //!   reject    the rejection (`kernel.reject`, the chain instance's): refused when the transaction is
 //!             not held or is proven, else its recording
-//!   checkBeef one BEEF whole (the host's `chain.check`): the check and its recording from the same
+//!   checkBeef one BEEF object whole (the host's `chain.check`): the check and its recording from the same
 //!             reads — the pass and the part — and the subject's status after it
 //!   statusOf  a followed transaction's status as held, with the proof behind its word where it has
 //!             one (the host's status deliveries)
@@ -52,7 +52,7 @@ const MerklePath = merkle.MerklePath;
 pub const Write = struct { name: []const u8, base: u64, was: ?[]const u8, cid: []const u8 };
 /// A reliance: the fact `name` is still at `version` (0: no fact) holding `cid`.
 pub const Reliance = struct { name: []const u8, version: u64, cid: ?[]const u8 };
-pub const Block = struct { cid: []const u8, bytes: []const u8 };
+pub const Block = record.Block;
 
 /// What a method decided.
 pub const Part = struct {
@@ -62,7 +62,7 @@ pub const Part = struct {
 };
 
 /// A refusal: the HTTP status, the code (the old chain app's), why.
-pub const Refusal = struct { status: u16, code: []const u8, reason: []const u8 };
+pub const Refusal = record.Refusal;
 
 // ---------------------------------------------------------------- the in-call view
 
@@ -756,12 +756,12 @@ pub fn proof(a: Allocator, r: Reader, txid: [32]u8, path: []const u8) !PartOut {
 
 // ---------------------------------------------------------------- the transaction check (a BEEF's bytes)
 
-/// `pointerOf`'s refusal of bytes that start with no BEEF pattern.
-pub const NOT_A_BEEF = "not a BEEF: the bytes start with no BEEF pattern";
+/// `pointerOf`'s refusal of a value that is not a BEEF object (record.zig).
+pub const NOT_A_BEEF_OBJECT = "not a BEEF: the value is not a BEEF object";
 
-/// What the check came to for one BEEF: the envelope for where the bytes were, the blocks to store
-/// (each transaction it carries, the nodes its BUMPs reveal, the pointer record), the pointer record's
-/// CID, the subject, and the transactions whose scripts were run here and passed.
+/// What the check came to for one BEEF: its stored form (the envelope, the blocks — each transaction
+/// it carries, the nodes its BUMPs reveal, the pointer record — the pointer record's CID: the one
+/// shape, record.storedOf), the subject, and the transactions whose scripts were run here and passed.
 pub const Pass = struct { envelope: Value, blocks: []const Block, pointer: []const u8, txid: [32]u8, verified: []const [32]u8 };
 
 pub const Pointed = union(enum) { pass: Pass, refused: Refusal };
@@ -770,22 +770,22 @@ fn refuse(a: Allocator, status: u16, code: []const u8, comptime f: []const u8, a
     return .{ .refused = .{ .status = status, .code = code, .reason = try std.fmt.allocPrint(a, f, args) } };
 }
 
-/// One BEEF's bytes proven against the chain (no chain yet, refused): its envelope, the blocks and its
-/// pointer record. Nothing is written. The check: it parses (one parser, beef.zig) and comes back to
-/// the same bytes from its record (lossless); every BUMP's root our header's at its height; every
-/// transaction no BUMP proves spends only transactions before it in the BEEF or held here and not
-/// dead, its scripts verified under the node's word for each input; a txid-only entry only for a
-/// transaction held and not dead (spv.zig); no carried transaction relies on a dead held one; no
-/// output a new unproven transaction spends is spent by another live transaction (ERR_SPENT), nor by
-/// another of this BEEF (ERR_CONFLICT).
-pub fn pointerOf(a: Allocator, r: Reader, bytes: []const u8) !Pointed {
-    if (beef.recognize(bytes) == null) return .{ .refused = .{ .status = 400, .code = "ERR_BEEF", .reason = NOT_A_BEEF } };
-    const b = beef.parse(a, bytes) catch |e| switch (e) {
+/// One BEEF OBJECT (record.zig: the shape with its nodes resolved) proven against the chain (no chain
+/// yet, refused), and its stored form (record.storedOf: the same shape the BEEF type stored where it
+/// entered, so the same blocks). Nothing is written. The check: the object a BEEF (record.parseObject;
+/// else NOT_A_BEEF_OBJECT); every BUMP's root our header's at its height; every transaction no BUMP
+/// proves spends only transactions before it in the BEEF or held here and not dead, its scripts
+/// verified under the node's word for each input; a txid-only entry only for a transaction held and
+/// not dead (spv.zig); no carried transaction relies on a dead held one; no output a new unproven
+/// transaction spends is spent by another live transaction (ERR_SPENT), nor by another of this BEEF
+/// (ERR_CONFLICT).
+pub fn pointerOf(a: Allocator, r: Reader, obj: Value) !Pointed {
+    const b = record.parseObject(a, obj) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return refuse(a, 400, "ERR_BEEF", "InvalidBeef: a BEEF that does not decode (it starts with a BEEF pattern)", .{}),
+        else => return refuse(a, 400, "ERR_BEEF", NOT_A_BEEF_OBJECT, .{}),
     };
-    const subject = b.subject() orelse return refuse(a, 400, "ERR_BEEF", "the BEEF carries no transaction", .{});
-    if ((b.find(subject) orelse return refuse(a, 400, "ERR_BEEF", "the BEEF carries no transaction", .{})).raw == null)
+    const subject = b.subject() orelse return refuse(a, 400, "ERR_BEEF", record.NO_TRANSACTION, .{});
+    if ((b.find(subject) orelse return refuse(a, 400, "ERR_BEEF", record.NO_TRANSACTION, .{})).raw == null)
         return refuse(a, 400, "ERR_BEEF", "the BEEF's subject is named by txid alone", .{});
     const tip = (try r.tip(a)) orelse return refuse(a, 409, "ERR_HELD", "no chain state (the chain has taken no header)", .{});
     const net = (try read.network(r, a)) orelse return error.NoBlockZero;
@@ -858,42 +858,12 @@ pub fn pointerOf(a: Allocator, r: Reader, bytes: []const u8) !Pointed {
         }
     }
 
-    // The blocks: each transaction carried, each BUMP's nodes when its root is our header's, the
-    // pointer record (each BUMP inline: no raw block).
-    var out = View.init(a, r, false);
-    for (b.entries) |e| if (e.raw) |raw| try out.putBlock(try a.dupe(u8, &store.hashCid(.tx, e.txid)), raw);
-    const checked = try a.alloc(record.Checked, b.bumps.len);
-    for (b.bumps, checked, 0..) |p, *c, i| {
-        const rev = merkle.reveal(a, p) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return refuse(a, 400, "ERR_BEEF", "BUMP {d} (height {d}): malformed, or its nodes conflict", .{ i, p.block_height }),
-        };
-        var ps: std.ArrayList(usize) = .empty;
-        for (b.entries, got.proven, 0..) |e, ok, k| if (ok) switch (e.format) {
-            .raw_with_bump => if (e.bump.? == i) try ps.append(a, k),
-            .raw => if (beef.bumpHas(p, e.txid) and flagged(p, e.txid)) try ps.append(a, k),
-            .txid_only => {},
-        };
-        c.* = .{ .block = null, .proves = ps.items, .root = rev.root };
-        const ours = (try read.rootAt(rd, a, p.block_height)) orelse continue;
-        if (!std.mem.eql(u8, &ours, &rev.root)) continue; // a BUMP proving nothing here (spv's "harmless")
-        const hh = (try r.header(a, p.block_height)).?.header.?;
-        c.block = try a.dupe(u8, &store.hashCid(.block, hh.hash));
-        for (rev.nodes) |n| try out.putBlock(try a.dupe(u8, &merkle.nodeCid(n.hash)), try a.dupe(u8, &n.bytes));
-    }
-    const rec_bytes = try cbor.encode(a, try record.pointerRecord(a, b, checked));
-    const pointer = try a.dupe(u8, &cbor.cidOf(rec_bytes));
-    try out.putBlock(pointer, rec_bytes);
-    const env = try record.envelope(a, b, pointer);
-    // Lossless: the record and the blocks give the bytes back exactly, else refused.
-    var bb = BlockList{ .blocks = out.blocks.items };
-    const back_bytes = record.wireOf(a, bb.getter(), env) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return refuse(a, 400, "ERR_BEEF", "NotCanonical: the BEEF does not come back from its record ({s})", .{@errorName(e)}),
+    // The stored form: the one shape (record.storedOf), the same the BEEF type stored.
+    const s = switch (try record.storedOf(a, b)) {
+        .refused => |x| return .{ .refused = x },
+        .ok => |x| x,
     };
-    if (!std.mem.eql(u8, back_bytes, bytes))
-        return refuse(a, 400, "ERR_BEEF", "NotCanonical: the BEEF is not in its canonical encoding (a varint not minimal, or BUMP flags beyond BRC-74's two bits): the sender re-encodes it", .{});
-    return .{ .pass = .{ .envelope = env, .blocks = out.blocks.items, .pointer = pointer, .txid = subject, .verified = got.verified } };
+    return .{ .pass = .{ .envelope = s.envelope, .blocks = s.blocks, .pointer = s.pointer, .txid = subject, .verified = got.verified } };
 }
 
 /// The median time past at `tip` (Q-L; bitcoin-sv block_index.h:720-733): the median of the times of
@@ -914,19 +884,6 @@ fn medianTimePast(r: Reader, a: Allocator, tip: u32) !u32 {
     std.mem.sort(u32, times[0..n], {}, std.sort.asc(u32));
     return times[n / 2];
 }
-
-/// Blocks as a getter.
-const BlockList = struct {
-    blocks: []const Block,
-    fn get(ptr: *anyopaque, _: Allocator, cid: []const u8) anyerror!?[]const u8 {
-        const s: *BlockList = @ptrCast(@alignCast(ptr));
-        for (s.blocks) |x| if (std.mem.eql(u8, x.cid, cid)) return x.bytes;
-        return null;
-    }
-    fn getter(s: *BlockList) read.Blocks {
-        return .{ .ptr = s, .getFn = get };
-    }
-};
 
 fn flagged(p: MerklePath, txid: [32]u8) bool {
     for (p.path[0]) |leaf| if (leaf.hash) |h| if (std.mem.eql(u8, &h.bytes, &txid)) return leaf.txid orelse false;
@@ -969,8 +926,8 @@ fn spvWhy(e: anyerror) []const u8 {
 
 pub const Recorded = union(enum) { ok: struct { part: Part, txid: [32]u8 }, refused: Refusal };
 
-/// The chain part for the pointer record the check made (`pointer`, read with the transactions from
-/// the instance's own blocks), from the chain as it stands now: every transaction it carries that is
+/// The chain part for the pointer record of the check's stored form (`pointer`, read with the
+/// transactions from that form's blocks), from the chain as it stands now: every transaction it carries that is
 /// not held yet, parents first — its bytes; for each input its spend fact and the output spent by it
 /// (unclaimed, or already claimed by this same transaction), the parent relied on (still held and not
 /// dead); its proof; its status (mined when its proof is our chain's, else pending); the proofs it
@@ -993,15 +950,23 @@ pub fn recordBeef(a: Allocator, r: Reader, pointer: []const u8, blocks: read.Blo
     const proven = try a.alloc(bool, b.entries.len);
     @memset(proven, false);
     const proving = try a.alloc(usize, b.entries.len); // the BUMP proving each, under our root
-    for (bumps, 0..) |bp, bi| {
+    // A BUMP whose root is ours proves each transaction it carries a path for: one marked with it,
+    // or one it flags as a client txid (spv.zig's rule; the check's SPV passed it).
+    if (bumps.len != b.bumps.len) return error.NotARecord;
+    for (bumps, b.bumps, 0..) |bp, p, bi| {
         const height = std.math.cast(u32, bp.getUint("height") orelse return error.NotARecord) orelse return error.NotARecord;
         const root = store.bitcoinHash(bp.getCid("root") orelse return error.NotARecord) orelse return error.NotARecord;
         const ours = (try read.rootAt(rd, a, height)) orelse continue;
         if (!std.mem.eql(u8, &ours, &root)) continue;
-        for (bp.getArray("proves") orelse &.{}) |k| {
-            if (k != .uint or k.uint >= b.entries.len) return error.NotARecord;
-            proven[@intCast(k.uint)] = true;
-            proving[@intCast(k.uint)] = bi;
+        for (b.entries, 0..) |e, k| {
+            const proves = switch (e.format) {
+                .raw_with_bump => e.bump.? == bi,
+                .raw => beef.bumpHas(p, e.txid) and flagged(p, e.txid),
+                .txid_only => false,
+            };
+            if (!proves) continue;
+            proven[k] = true;
+            proving[k] = bi;
         }
     }
     const fresh = try a.alloc(bool, b.entries.len);
@@ -1085,14 +1050,14 @@ pub const Beefed = union(enum) {
     refused: Refusal,
 };
 
-/// One BEEF's bytes, the check and its recording in one call (kernel-app section 6: one tool, one
+/// One BEEF object, the check and its recording in one call (kernel-app section 6: one tool, one
 /// rule, for a route's check and for a step's submit): `pointerOf`, then `recordBeef` over the blocks
-/// the check made, from the chain as the same reader stands. Nothing is written: the caller keeps the
+/// of its stored form, from the chain as the same reader stands. Nothing is written: the caller keeps the
 /// part with the call and writes it with the step that carries it (its bases and reliances the
 /// conditions of that write). Run again from a fresh read, the scripts the first run passed are not
 /// run again (the host's validated set, `Reader.validated`).
-pub fn checkBeef(a: Allocator, r: Reader, bytes: []const u8) !Beefed {
-    const p = switch (try pointerOf(a, r, bytes)) {
+pub fn checkBeef(a: Allocator, r: Reader, obj: Value) !Beefed {
+    const p = switch (try pointerOf(a, r, obj)) {
         .refused => |x| return .{ .refused = x },
         .pass => |x| x,
     };

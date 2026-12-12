@@ -2,7 +2,7 @@
 //! preview1 imports with f(…, out, cap) → n and `take` for a result that did not fit
 //! (kernel-zig/src/program.zig). A program reaches them through the context it is handed (runtime
 //! stage B, E10; thread.zig): `s.state(fact)` (→ its `sk.Id`), `s.stateId(name, id)`, `s.facts(query)`, `s.read(path)`, `s.list(dir)`,
-//! `s.write(path, bytes)`, `s.remove(path)`, `s.call("<app>.<fn>", arg)`, `c.sign(frame)`, `s.submit(beef)`,
+//! `s.write(path, bytes)`, `s.remove(path)`, `s.call("<app>.<fn>", arg)`, `c.sign(frame)`, `s.submit(object)` (a BEEF object),
 //! `s.stateTyped(name, type, bytes)` — an error
 //! whose message `lastError()` holds. Nothing here opens a block by its hash. Below the imports: the
 //! service requests (`srv`, `subscribe`), subscriptions (`on`), the record readers.
@@ -104,7 +104,7 @@ pub const raw = struct {
     pub extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     pub extern "skein" fn off(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     pub extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
-    pub extern "skein" fn submit(beef: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    pub extern "skein" fn submit(object: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
 
 /// The chain slice: `query` (a map) with `source` set — for a check's or a read's `facts`, a read of

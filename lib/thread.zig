@@ -312,16 +312,20 @@ pub const Step = struct {
         return kernel.call(s.a, ref, name, arg);
     }
 
-    /// Hand a BEEF to the chain (kernel-app section 6: the one chain call, as a route's `kernel.beef`
-    /// hands its body): the chain checks it and works out what it would record, and that rides this
-    /// step's write — all of it lands with the step, or none of it (a failed step lands nothing of
-    /// it). Passed: the instance follows the transaction (`kernel/chain/tx/<txid hex>`; `on` that
-    /// name hears its statuses), and the step is handed its txid and its status after the BEEF.
-    /// Refused: the chain's word (ERR_SPENT, ERR_HELD, ERR_BEEF, …). Any number per step; a later
-    /// BEEF may spend what an earlier one of the step carried. Only an app holding the kernel
-    /// service `chain`.
-    pub fn submit(s: *Step, beef: []const u8) !Submitted {
-        return kernel.submit(s.a, beef);
+    /// Hand a BEEF OBJECT to the chain (kernel-app section 6: the one chain call, as a route's
+    /// `kernel.beef` hands the object its row's BEEF type made): the chain checks it and works out
+    /// what it would record, and that rides this step's write — all of it lands with the step, or
+    /// none of it (a failed step lands nothing of it). Passed: the instance follows the transaction
+    /// (`kernel/chain/tx/<txid hex>`; `on` that name hears its statuses), and the step is handed its
+    /// txid and its status after the BEEF. Refused: the chain's word (ERR_SPENT, ERR_HELD, ERR_BEEF,
+    /// …; not a BEEF object: ERR_BEEF). Any number per step; a later BEEF may spend what an earlier
+    /// one of the step carried. Only an app holding the kernel service `chain`.
+    ///
+    /// `object`: the BEEF object as a row of the BEEF type hands it (an `sk.Value`), or the chain
+    /// package's `chain.record.Object` (made from wire bytes by `Object.fromWire`) — any value with
+    /// `encode(Allocator) ![]u8` giving its dag-cbor. It crosses as its dag-cbor.
+    pub fn submit(s: *Step, object: anytype) !Submitted {
+        return kernel.submit(s.a, try objectBytes(s.a, object));
     }
 };
 
@@ -395,8 +399,8 @@ pub const Check = struct {
     }
     /// As `Step.submit`: what the chain would record rides the write of the step that admits the
     /// request (as a route's `kernel.beef`'s does), and that step follows the transaction.
-    pub fn submit(c: *Check, beef: []const u8) !Submitted {
-        return kernel.submit(c.a, beef);
+    pub fn submit(c: *Check, object: anytype) !Submitted {
+        return kernel.submit(c.a, try objectBytes(c.a, object));
     }
 };
 
@@ -565,8 +569,8 @@ pub const Call = struct {
         return kernel.call(c.a, ref, name, arg);
     }
     /// As `Step.submit` (from a check: as `Check.submit`): part of the caller's step or check.
-    pub fn submit(c: *Call, beef: []const u8) !Submitted {
-        return kernel.submit(c.a, beef);
+    pub fn submit(c: *Call, object: anytype) !Submitted {
+        return kernel.submit(c.a, try objectBytes(c.a, object));
     }
 
     /// Key work (design section 6): a BRC-100 request frame (8, 11, 12, 13, 15) → the identity of
@@ -581,6 +585,13 @@ pub const Call = struct {
 };
 
 /// The kernel calls behind the contexts' methods (the raw imports, sk.raw).
+/// A BEEF object's dag-cbor (`submit`): an `sk.Value` encoded, or a value's own `encode(Allocator)`
+/// (the chain package's `chain.record.Object`).
+fn objectBytes(a: Allocator, object: anytype) ![]const u8 {
+    if (@TypeOf(object) == Value) return cbor.encode(a, object);
+    return object.encode(a);
+}
+
 const kernel = struct {
     fn context(a: Allocator) !Context {
         return contextOf(a, try sk.result(a, sk.raw.context, .{}));
@@ -641,8 +652,8 @@ const kernel = struct {
         if (sk.raw.remove(path.ptr, n32(path.len)) < 0) return sk.failed();
     }
 
-    fn submit(a: Allocator, beef: []const u8) !Submitted {
-        const out = try sk.result(a, sk.raw.submit, .{ beef.ptr, n32(beef.len) });
+    fn submit(a: Allocator, object: []const u8) !Submitted {
+        const out = try sk.result(a, sk.raw.submit, .{ object.ptr, n32(object.len) });
         const v = cbor.decode(a, out) catch return sk.report("submit: the answer is not dag-cbor");
         if (v.get("refused")) |r| return .{ .refused = .{
             .status = std.math.cast(u16, Value.intOf(r.get("status")) orelse 0) orelse 0,

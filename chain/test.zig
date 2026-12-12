@@ -90,9 +90,9 @@ fn envelopeOf(a: std.mem.Allocator, s: lib.store.Store, bytes: []const u8) !lib.
     const b = try beef.parse(a, bytes);
     for (b.entries) |e| if (e.raw) |r| try s.putBlock(&lib.store.hashCid(.tx, e.txid), r);
     const checked = try a.alloc(lib.record.Checked, b.bumps.len);
-    for (b.bumps, checked) |p, *c| c.* = .{ .block = null, .proves = &.{}, .root = (try lib.merkle.reveal(a, p)).root };
+    for (b.bumps, checked) |p, *c| c.* = .{ .root = (try lib.merkle.reveal(a, p)).root };
     const rc = try s.putValue(a, try lib.record.pointerRecord(a, b, checked));
-    return lib.record.envelope(a, b, rc);
+    return lib.record.envelope(a, b, rc, b.subject().?);
 }
 
 test "record: wireOf gives back the exact bytes of every form (V2 Atomic, V1, Outpoint, V2 with a txid-only entry, Subject)" {

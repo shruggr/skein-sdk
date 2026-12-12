@@ -31,6 +31,10 @@
 //              of its own, the rest kept around it (imports cbor, sk, dagjson,
 //              types); built as the type module `brc33` (artifact: brc33.wasm,
 //              always ReleaseSafe) named by `brc33_name` (`cid`, `text`)
+//   beef       the BEEF type: a BEEF's wire bytes as the chain package's one     types/beef/beef.zig
+//              shape (chain/src/record.zig); built as the type module `beef`
+//              (artifact: beef.wasm, always ReleaseSafe) named by `beef_name`;
+//              with the chain module only
 //   app        an app's installed manifest, `<app>/app/etc/app.json` by path  lib/app.zig
 //              (imports cbor, sk, dagjson)
 //   chain      the chain library and the chain module: headers and the       chain/src/lib.zig
@@ -94,6 +98,16 @@ pub fn build(b: *std.Build) void {
     const ctests = b.addTest(.{ .root_module = chainModule(b, "chain/test.zig", target, optimize, c.mst) });
     test_step.dependOn(&b.addRunArtifact(ctests).step);
 
+    // The BEEF type module and its name (types/beef/main.zig over types/beef/beef.zig and the chain
+    // package's one shape, chain/src/record.zig).
+    const beef_wasm = typeModule(b, "beef", "types/beef/main.zig");
+    b.installArtifact(beef_wasm);
+    b.step("beef", "the BEEF type module: zig-out/bin/beef.wasm").dependOn(&b.addInstallArtifact(beef_wasm, .{}).step);
+    _ = b.addModule("beef_name", .{ .root_source_file = typeName(b, beef_wasm) });
+    const beef_type = b.createModule(.{ .root_source_file = b.path("types/beef/beef.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "chain", .module = chain } } });
+    const btests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("types/beef/test.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "chain", .module = chain }, .{ .name = "beef", .module = beef_type } } }) });
+    test_step.dependOn(&b.addRunArtifact(btests).step);
+
     if (!with_wallet) return;
     const wallet = walletModule(b, "wallet/src/lib.zig", target, optimize, c.mst, chain);
     b.modules.put(b.graph.arena, "wallet", wallet) catch @panic("OOM");
@@ -126,13 +140,15 @@ fn typeModule(b: *std.Build, name: []const u8, root: []const u8) *std.Build.Step
     const dagjson = b.createModule(.{ .root_source_file = b.path("lib/dagjson.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{.{ .name = "cbor", .module = w.cbor }} });
     const types = b.createModule(.{ .root_source_file = b.path("lib/types.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk } } });
     const brc33 = b.createModule(.{ .root_source_file = b.path("lib/brc33.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "dagjson", .module = dagjson }, .{ .name = "types", .module = types } } });
+    const chain = chainModule(b, "chain/src/lib.zig", wasi, .ReleaseSafe, w.mst);
+    const beef = b.createModule(.{ .root_source_file = b.path("types/beef/beef.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "chain", .module = chain } } });
     return b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
         .root_source_file = b.path(root),
         .target = wasi,
         .optimize = .ReleaseSafe,
         .single_threaded = true,
         .strip = true,
-        .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "brc33", .module = brc33 } },
+        .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "brc33", .module = brc33 }, .{ .name = "beef", .module = beef } },
     }) });
 }
 

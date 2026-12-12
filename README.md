@@ -36,8 +36,16 @@ For apps:
 For the kernel and hosts:
 
 - `chain` (`chain/src/lib.zig`): the chain module: headers and the networks' rules, BEEF, merkle proofs
-  as blocks, the chain's facts. Skein's host runs it as wasm; an app hands BEEFs to it with `submit`
-  and does not import it.
+  as blocks, the chain's facts. Skein's host runs it as wasm; an app hands BEEF objects to it with
+  `submit`. An app may import it for the BEEF's one shape (`chain.record`): `chain.record.Object`, the
+  BEEF object, made from wire bytes by `Object.fromWire` (the BEEF type's map, then the object),
+  given back as bytes by `o.wire(a)`, parsed by `o.parse(a)`.
+- `beef` (`types/beef/beef.zig`, with `chain`): the BEEF type. The package builds it as the type
+  module `beef` (`sdk.artifact("beef")`, `beef.wasm`) and names it by the module `beef_name`. Its map
+  takes a BEEF's wire bytes apart into the stored envelope and the blocks (the pointer record, each
+  transaction, the merkle nodes each BUMP reveals), refusing what is not a BEEF and a BEEF that does
+  not come back exactly (400 ERR_BEEF); its hydrate gives the bytes back, the BEEF object, and the
+  pointer record's ID.
 
 Present, not part of the app API on this branch, with no promise either way: `message`
 (`lib/message.zig`), `mst` (`src/mst.zig`), `wallet` (`wallet/src/lib.zig`), `inscription`
@@ -71,7 +79,7 @@ answer is a failure, whose message `error` hands over. The contexts below wrap a
 | `on` | start a thread of a class on each later statement of a fact name |
 | `off` | end an `on` |
 | `srv` | a request to a host service: states `kernel/srv/<service>/<path>` |
-| `submit` | hand a BEEF to the chain → pass or the chain's refusal (only an app holding the service `chain`) |
+| `submit` | hand a BEEF object (its dag-cbor) to the chain → pass or the chain's refusal (only an app holding the service `chain`) |
 <!-- lib/sk.zig:53-82 (the raw imports, rt-b a25b5ba); skein kernel-zig/README.md "The host surface" -->
 
 What the kernel answers to each, and the failures, are in skein's
@@ -133,9 +141,9 @@ Each function is handed a context. Every context has `a` (an allocator for the r
   fields: ?[]const u8, self: {handle, identity: ?[33]u8}}` (what `context()` answers; the absent parts
   null).
 - `sk.Request`: `{method, path, query, headers, body, sender: ?{key, scheme}, passed, id}`. `body` is
-  bytes. `passed` is what each of the row's checks passed on, in order. On a row that names
-  `kernel.beef`, `body` is the BEEF's exact bytes as sent (parse them with `chain.beef.parse`), and
-  kernel.beef's entry in `passed` is the chain's pass.
+  bytes. `passed` is what each of the row's checks passed on, in order. A row that names
+  `kernel.beef` names the BEEF type (`type`, below): its body is the BEEF object, which the chain
+  checked, and kernel.beef's entry in `passed` is the chain's pass.
 - A row that names a type (`type: "<CID text>"`) hands its type's OBJECT as the body, and `ids`, the
   IDs the object resolved (in the type's order), which `stateId` takes. A function declares the body
   it takes by its parameter: `sk.ArrivalOf(B)`, `sk.CheckInputOf(B)`, `sk.RequestOf(B)`, with `B`
@@ -156,7 +164,9 @@ Each function is handed a context. Every context has `a` (an allocator for the r
 - `sk.Next`: `.done = Value` or `.wait = {threads, method}`, made with `s.done(v)` and
   `s.wait(threads, "method")`.
 - `sk.Outcome`: `.value = Value` or `.failed = {kind, message}`.
-- `sk.Submitted`: `.pass = {txid, version, status}` or `.refused = sk.Refuse`.
+- `sk.Submitted`: `.pass = {txid, version, status}` or `.refused = sk.Refuse`. `submit` takes the
+  BEEF object: an `sk.Value` (as a BEEF row hands it) or `chain.record.Object` (any value with
+  `encode(Allocator)` giving its dag-cbor); the SDK's library does not import `chain`.
 - `sk.Id`, `sk.ThreadId`: a content's ID and a thread's ID.
 - `sk.StepRecord`: a step as an app reads it, the record of a `kernel/step` row (or of a
   `kernel/thread/<T>` row at place 0), decoded by `sk.stepRecordOf(a, record)`: `{tick, parent: ?Id,
