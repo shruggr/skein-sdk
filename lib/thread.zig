@@ -105,9 +105,11 @@ pub const Failure = struct { kind: []const u8, message: []const u8 };
 pub const Outcome = union(enum) { value: Value, failed: Failure };
 
 /// A request: the payload's fields (the path is the route), its proven sender (absent for an
-/// unsigned request), what each of the row's checks passed on, in row order (a kernel check's
-/// is null), and its ID (the request package's; set on a step's arrival, null in a read). `passed`
-/// is what the checks saw at the admitting step, not a promise that it still holds (the header).
+/// unsigned request), what each of the row's checks passed on, in row order, and its ID (the
+/// request package's; set on a step's arrival, null in a read). `passed` is what the checks saw at
+/// the admitting step, not a promise that it still holds (the header). On a `kernel.beef` row the
+/// body is the BEEF's exact bytes as sent (the kernel rebuilds them from the blocks it keeps), and
+/// kernel.beef's entry in `passed` is the chain's pass, {txid, version, status} (`Passed.of`).
 pub const Request = struct {
     method: []const u8,
     path: []const u8,
@@ -330,10 +332,29 @@ pub const CheckInput = struct {
 };
 
 pub const Refuse = struct { status: u16, code: ?[]const u8 = null, reason: []const u8 };
-/// A BEEF the chain passed (`submit`): its subject's txid (display order: its hex names
-/// `kernel/chain/tx/<txid hex>`), and that transaction's status after the BEEF — the version of the
-/// chain's `chain/tx/<txid>` and its word (pending, mined, …).
-pub const Passed = struct { txid: [32]u8, version: u64, status: []const u8 };
+/// A BEEF the chain passed (`submit`, and a `kernel.beef` row's entry in `Request.passed`): its
+/// subject's txid (display order: its hex names `kernel/chain/tx/<txid hex>`), and that
+/// transaction's status after the BEEF — the version of the chain's `chain/tx/<txid>` and its word
+/// (pending, mined, …).
+pub const Passed = struct {
+    txid: [32]u8,
+    version: u64,
+    status: []const u8,
+
+    /// The pass a value is — {txid: bytes(32), version, status}, as `submit` gets it and as
+    /// kernel.beef hands it on in `Request.passed` — or null: not one.
+    pub fn of(v: ?Value) ?Passed {
+        const p = v orelse return null;
+        if (p != .map) return null;
+        const txid = Value.bytesOf(p.get("txid")) orelse return null;
+        if (txid.len != 32) return null;
+        return .{
+            .txid = txid[0..32].*,
+            .version = std.math.cast(u64, Value.intOf(p.get("version")) orelse return null) orelse return null,
+            .status = Value.str(p.get("status")) orelse return null,
+        };
+    }
+};
 /// What `submit` came to: passed, or the chain's refusal as it is.
 pub const Submitted = union(enum) { pass: Passed, refused: Refuse };
 /// A check's answer: pass, handing `value` on to the handler (`passed`), or refuse. A pass holds
@@ -492,13 +513,7 @@ const kernel = struct {
             .reason = Value.str(r.get("reason")) orelse "",
         } };
         const p = v.get("pass") orelse return sk.report("submit: the answer is neither pass nor refused");
-        const txid = Value.bytesOf(p.get("txid")) orelse return sk.report("submit: the pass names no txid");
-        if (txid.len != 32) return sk.report("submit: the pass's txid is not 32 bytes");
-        return .{ .pass = .{
-            .txid = txid[0..32].*,
-            .version = std.math.cast(u64, Value.intOf(p.get("version")) orelse 0) orelse 0,
-            .status = Value.str(p.get("status")) orelse return sk.report("submit: the pass names no status"),
-        } };
+        return .{ .pass = Passed.of(p) orelse return sk.report("submit: the pass is not {txid: bytes(32), version, status}") };
     }
 
     fn call(a: Allocator, ref: []const u8, name: ?[]const u8, arg: anytype) !Value {
@@ -950,6 +965,39 @@ test "D16: a request's body decodes strictly — absent or null is empty, bytes 
     const req = (try withBody(a, env.value())).get("request").?;
     try testing.expectError(error.Reported, checkInputOf(a, req));
     try testing.expectError(error.Reported, requestOf(a, req));
+}
+
+test "a kernel.beef row's request: the body is the BEEF's bytes, kernel.beef's `passed` entry the chain's pass (Passed.of); an app check's value beside it as it is" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const beef = "\x01\x01\x01\x01BEEF bytes as sent";
+    const txid = [_]u8{0xab} ** 32;
+    var pass = cbor.MapBuilder.init(a);
+    try pass.put("txid", .{ .bytes = &txid });
+    try pass.put("version", cbor.int(1));
+    try pass.put("status", cbor.string("pending"));
+    const arr = try withBody(a, .{ .bytes = beef });
+    var q = cbor.MapBuilder.init(a);
+    for (arr.get("request").?.map) |e| if (!eql(u8, e.key, "passed")) try q.put(e.key, e.value);
+    try q.put("passed", .{ .array = try a.dupe(Value, &.{ cbor.string("an app check's"), pass.value() }) });
+    var m = cbor.MapBuilder.init(a);
+    try m.put("at", cbor.int(5));
+    try m.put("request", q.value());
+    const r = (try arrivalOf(a, m.value())).kind.request;
+    try testing.expectEqualStrings(beef, r.body);
+    try testing.expect(Passed.of(r.passed[0]) == null);
+    const p = Passed.of(r.passed[1]).?;
+    try testing.expectEqualSlices(u8, &txid, &p.txid);
+    try testing.expectEqual(@as(u64, 1), p.version);
+    try testing.expectEqualStrings("pending", p.status);
+    // Not a pass: no txid, a txid not 32 bytes, no status.
+    try testing.expect(Passed.of(null) == null);
+    var short = cbor.MapBuilder.init(a);
+    try short.put("txid", .{ .bytes = "x" });
+    try short.put("version", cbor.int(1));
+    try short.put("status", cbor.string("pending"));
+    try testing.expect(Passed.of(short.value()) == null);
 }
 
 test "program: a class's methods run over its fields; a wait names the method; done ends it" {
