@@ -93,6 +93,7 @@ pub fn main() u8 {
         .classes = .{ .claim = sk.Class(None, .{ .start = claim }) },
         .checks = .{ .free = free },
         .reads = .{ .lookup = lookup },
+        .doors = .{ .internal = sk.doors.noHeaders },
         .calls = .{ .resolve = resolve },
     });
 }
@@ -102,6 +103,7 @@ pub fn main() u8 {
 class method:  fn (*F, sk.Arrival, *sk.Step) anyerror!sk.Next       F: the class's fields
 check:         fn (*sk.Check, sk.CheckInput) anyerror!sk.Verdict
 read:          fn (*sk.Read, sk.Request) anyerror!sk.Value
+door:          fn (*sk.Door, sk.DoorInput) anyerror!sk.DoorAnswer
 call:          fn (*sk.Call, sk.Value) anyerror!sk.Value
 ```
 
@@ -130,6 +132,8 @@ Each function is handed a context. Every context has `a` (an allocator for the r
   and `as` (the name it was called under, or null).
 - `sk.Check`: `facts`, `read`, `list`, `call`, `submit`. It writes nothing.
 - `sk.Read` (a read row): `facts`, `read`, `list`, `call`, and `row`. It writes nothing.
+- `sk.Door` (a door a row names, `door: "<app>.<fn>"`): `facts`, `read`, `list`, `call`. It writes
+  nothing and does no key work.
 
 `sk.on`, `sk.off`, `sk.srv` and `sk.subscribe` are free functions, used in a step.
 
@@ -140,7 +144,9 @@ Each function is handed a context. Every context has `a` (an allocator for the r
 - `sk.Context`: `{thread: ?sk.ThreadId, class: ?[]const u8, method: ?[]const u8, arrival: ?sk.Arrival,
   fields: ?[]const u8, self: {handle, identity: ?[33]u8}}` (what `context()` answers; the absent parts
   null).
-- `sk.Request`: `{method, path, query, headers, body, sender: ?{key, scheme}, passed, id}`. `body` is
+- `sk.Request`: `{method, path, query, headers, body, sender: ?{key, scheme}, passed, id}`. `headers`
+  are the ones the row's door kept; `sender` is the key the row's door proved, `scheme` that door's name
+  (`kernel.brc104`, `kernel.signed`, `<app>.<fn>`). `body` is
   bytes. `passed` is what each of the row's checks passed on, in order. A row that names
   `kernel.beef` names the BEEF type (`type`, below): its body is the BEEF object, which the chain
   checked, and kernel.beef's entry in `passed` is the chain's pass.
@@ -155,12 +161,18 @@ Each function is handed a context. Every context has `a` (an allocator for the r
   (null: not a pass).
 - `sk.Firing`: `{name, record, passed, id, sender}`: a fact that started the thread (`on`, an event
   row, or a subscription's delivery from another instance). For a delivery, `name` is the route,
-  `record` is `{source, name, version, cid, record}`, and `sender` is the signer when the fact is a
-  signed request record addressed to this instance, else null. An `on` or an event row's firing has
-  no sender.
+  `record` is `{source, name, version, cid, record}`, and `sender` is who the route's door proved when
+  the fact is a request record (e.g. a `kernel.signed` signature part that verifies), else null. An
+  `on` or an event row's firing has no sender.
 - `sk.CheckInput`: the request's fields and the `row`; for a delivery, `firing` and `sender`; for an
   event row, `firing`.
 - `sk.Verdict`: `.pass = ?Value` or `.refuse = sk.Refuse{status, code?, reason}`.
+- `sk.DoorInput`: `{request: sk.DoorRequest, signature: ?Value, row}`: the request as it arrived
+  (`{method, path, query, headers, body}`: the path as signed, every header the host gave, names
+  lower-cased, the body's bytes) and the record's signature part, if any. `sk.DoorAnswer`: `.admit =
+  {request: sk.DoorRequest, identity: ?[33]u8}` (the request the row goes on with: what is stored, what
+  the type maps, what the checks and the handler see) or `.refuse = sk.Refuse`. `sk.doors.noHeaders` is
+  the SDK's door for internally produced requests: no identity, no headers kept.
 - `sk.Next`: `.done = Value` or `.wait = {threads, method}`, made with `s.done(v)` and
   `s.wait(threads, "method")`.
 - `sk.Outcome`: `.value = Value` or `.failed = {kind, message}`.

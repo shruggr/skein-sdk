@@ -61,6 +61,11 @@ pub const Submitted = thread.Submitted;
 pub const Passed = thread.Passed;
 pub const Submission = thread.Submission;
 pub const Read = thread.Read;
+pub const Door = thread.Door;
+pub const DoorRequest = thread.DoorRequest;
+pub const DoorInput = thread.DoorInput;
+pub const DoorAnswer = thread.DoorAnswer;
+pub const doors = thread.doors;
 pub const Call = thread.Call;
 pub const DirEntry = thread.DirEntry;
 pub const header = thread.header;
@@ -159,10 +164,9 @@ pub fn subscriptionRecord(a: Allocator, route: []const u8, end: bool) !Value {
 /// `route` is live and the version is newer than the one the route took last (else 409, and that
 /// delivery is done) — bookkeeping that proves nothing. From an instance the fact is then passed in
 /// AS A REQUEST TO `route`, which names a request row (its path), and meets that row's door: a fact
-/// that is a signed request record addressed to this instance is admitted once and its signer is
-/// the sender (`signed` takes only what is addressed to this instance's key; `brc104` only its own
-/// sessions); anything else has no sender and gets in only at a row whose role is `anyone`, judged by
-/// its checks. The checks and the handler get a firing {name: route, record: {source, name, version,
+/// that is a request record is handed to the door (the default door, `kernel.signed`: a signature
+/// part that verifies is admitted once and its signer is the sender); anything else has no sender
+/// and gets in only at a row whose role is `anyone`, judged by its checks. The checks and the handler get a firing {name: route, record: {source, name, version,
 /// cid, record}, sender}. A refusal ends a delivery; nothing is offered again. No order is promised:
 /// a version that arrives after a newer one was taken is refused as not newer.
 pub fn subscribe(a: Allocator, source: []const u8, fact: []const u8, route: []const u8) !void {

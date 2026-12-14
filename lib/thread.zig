@@ -26,6 +26,7 @@
 //!   methods: fn (*F, sk.Arrival, *sk.Step) anyerror!sk.Next
 //!   checks:  fn (*sk.Check, sk.CheckInput) anyerror!sk.Verdict
 //!   reads:   fn (*sk.Read, sk.Request) anyerror!sk.Value
+//!   doors:   fn (*sk.Door, sk.DoorInput) anyerror!sk.DoorAnswer
 //!   calls:   fn (*sk.Call, sk.Value) anyerror!sk.Value   (the argument, decoded)
 //!
 //! A method is handed its routing (the class and the method: `dispatch` calls it by name), its input
@@ -133,7 +134,8 @@ pub const Id = struct {
 /// The instance a program runs in: its handle and its identity key.
 pub const Self = struct { handle: []const u8, identity: ?[33]u8 };
 pub const Header = struct { name: []const u8, value: []const u8 };
-/// A signed request's proven sender: its key and the scheme it signed under ("brc104" | "signed").
+/// A request's proven sender: its key, and `scheme` the name of the door that proved it (the row's
+/// door: "kernel.brc104", "kernel.signed", or an app's "<app>.<fn>").
 pub const Sender = struct { key: [33]u8, scheme: []const u8 };
 pub const Failure = struct { kind: []const u8, message: []const u8 };
 /// How a waited-on thread ended: its done value, or its failure.
@@ -175,8 +177,8 @@ pub const Request = RequestOf([]const u8);
 /// (set on a step's arrival; null in a check). A subscription's delivery from another instance is
 /// passed in as a request to its route (a request row) and meets that row's door: `name` is the
 /// route, `record` the package {source, name, version, cid, record}, and `sender` who the door
-/// proved — the signer of a fact that is a signed request record addressed to this instance; null
-/// for anything else (then only a row whose role is `anyone` admits it, its checks judging the
+/// proved when the fact is a request record (the default door: a signature part that verifies);
+/// null for anything else (then only a row whose role is `anyone` admits it, its checks judging the
 /// content).
 pub const Firing = struct { name: []const u8, record: Value, passed: []const ?Value = &.{}, id: ?Id = null, sender: ?Sender = null };
 
@@ -568,6 +570,80 @@ pub const Read = struct {
     }
 };
 
+/// A DOOR: the filter the kernel runs on a request when its row names it (`door: "<app>.<fn>"`),
+/// before the row's role, its type and its checks. It is handed the request as it arrived and builds
+/// the request the row goes on with (`DoorAnswer.admit`): what it keeps is what is stored, what the
+/// type maps and the checks and the handler see. It may name an identity (the proven sender the row's
+/// role is gated with); a door of an app does no key work (it has no way to ask the wallet). It runs
+/// as a check runs: deterministic, it looks up, reads and calls, and writes nothing. The kernel's own
+/// doors are `kernel.brc104` and `kernel.signed` (a row that names no door gets `kernel.signed`).
+pub const Door = struct {
+    a: Allocator,
+
+    /// The door's context: `self` (no step runs: no thread).
+    pub fn context(d: *Door) !Context {
+        return kernel.context(d.a);
+    }
+    /// As `Step.now`: the arrival's time, plus the door's fuel so far.
+    pub fn now(d: *Door) i64 {
+        _ = d;
+        return kernel.now();
+    }
+    /// As `Check.facts`.
+    pub fn facts(d: *Door, query: Value) !Value {
+        return kernel.facts(d.a, query);
+    }
+    /// As `Check.read`.
+    pub fn read(d: *Door, path: []const u8) !?[]u8 {
+        return kernel.read(d.a, path);
+    }
+    /// As `Check.list`.
+    pub fn list(d: *Door, dir: []const u8) !?[]DirEntry {
+        return kernel.list(d.a, dir);
+    }
+    /// As `Check.call`.
+    pub fn call(d: *Door, ref: []const u8, arg: anytype) !Value {
+        return kernel.call(d.a, ref, null, arg);
+    }
+};
+
+/// A request as a door is handed it and answers it: {method, path, query, headers, body}. Handed:
+/// the path as signed (not rebased on the route), every header the host gave (names lower-cased), the
+/// body's bytes.
+pub const DoorRequest = struct {
+    method: []const u8,
+    path: []const u8,
+    query: []const u8,
+    headers: []const Header,
+    body: []const u8,
+};
+
+/// What a door is handed: the request as it arrived, the record's signature part as it came (null:
+/// none), and the row that names the door.
+pub const DoorInput = struct {
+    request: DoorRequest,
+    signature: ?Value = null,
+    row: Value,
+};
+
+/// A door's answer: the request built (and the identity it proved, if any), or a refusal.
+pub const DoorAnswer = union(enum) {
+    admit: struct { request: DoorRequest, identity: ?[33]u8 = null },
+    refuse: Refuse,
+};
+
+/// Doors the SDK provides, for an app to serve under its own name (`.doors = .{ .<fn> = sk.doors.<door> }`
+/// in its program, `door: "<app>.<fn>"` on its rows).
+pub const doors = struct {
+    /// The no-headers door, for internally produced requests: no identity, no headers kept; the
+    /// method, path, query and body as they arrived.
+    pub fn noHeaders(_: *Door, in: DoorInput) anyerror!DoorAnswer {
+        var r = in.request;
+        r.headers = &.{};
+        return .{ .admit = .{ .request = r } };
+    }
+};
+
 /// A called function's context (`fn (c: *sk.Call, arg: sk.Value) anyerror!sk.Value`): it runs
 /// inside its caller's step (or check, or read), answers at once and cannot wait; what it states and
 /// writes lands with that step, under this app's name (the kernel refuses a write when the caller is
@@ -802,6 +878,12 @@ pub fn dispatch(comptime spec: anytype, a: Allocator, in: Value) !Value {
             return verdictValue(a, try @field(spec.checks, f.name)(&c, try checkInputAs(I.Body, a, try argOf(a, in))));
         };
     }
+    if (flag(in, "door") and @hasField(@TypeOf(spec), "doors")) {
+        inline for (@typeInfo(@TypeOf(spec.doors)).@"struct".fields) |f| if (eql(u8, f.name, func)) {
+            var d: Door = .{ .a = a };
+            return doorAnswerValue(a, try @field(spec.doors, f.name)(&d, try doorInputOf(a, try argOf(a, in))));
+        };
+    }
     if (flag(in, "read") and @hasField(@TypeOf(spec), "reads")) {
         inline for (@typeInfo(@TypeOf(spec.reads)).@"struct".fields) |f| if (eql(u8, f.name, func)) {
             const arg = try argOf(a, in);
@@ -815,17 +897,17 @@ pub fn dispatch(comptime spec: anytype, a: Allocator, in: Value) !Value {
             return @field(spec.calls, f.name)(&c, try argOf(a, in));
         };
     }
-    const what = if (flag(in, "check")) "check or function" else if (flag(in, "read")) "read or function" else "function";
+    const what = if (flag(in, "check")) "check or function" else if (flag(in, "read")) "read or function" else if (flag(in, "door")) "door or function" else "function";
     return sk.report(try std.fmt.allocPrint(a, "no {s} {s} in this program", .{ what, func }));
 }
 
-/// A name is one of the program's checks, reads and called functions, never two.
+/// A name is one of the program's checks, reads, doors and called functions, never two.
 fn distinctNames(comptime spec: anytype) void {
-    const tables = .{ "checks", "reads", "calls" };
+    const tables = .{ "checks", "reads", "doors", "calls" };
     inline for (tables, 0..) |t, i| if (@hasField(@TypeOf(spec), t)) {
         inline for (@typeInfo(@TypeOf(@field(spec, t))).@"struct".fields) |f| {
             inline for (tables, 0..) |u, j| if (j > i and @hasField(@TypeOf(spec), u)) {
-                if (@hasField(@TypeOf(@field(spec, u)), f.name)) @compileError("sk.program: " ++ f.name ++ " is in both " ++ t ++ " and " ++ u ++ " (a name is one of a program's checks, reads and calls)");
+                if (@hasField(@TypeOf(@field(spec, u)), f.name)) @compileError("sk.program: " ++ f.name ++ " is in both " ++ t ++ " and " ++ u ++ " (a name is one of a program's checks, reads, doors and calls)");
             };
         }
     };
@@ -872,6 +954,53 @@ pub fn verdictValue(a: Allocator, v: Verdict) !Value {
         },
     }
     return m.value();
+}
+
+/// {request: {method, path, query, headers, body}, identity?: bytes(33)} | {refuse: {status, code?,
+/// reason}}.
+pub fn doorAnswerValue(a: Allocator, v: DoorAnswer) !Value {
+    var m = cbor.MapBuilder.init(a);
+    switch (v) {
+        .admit => |x| {
+            var h = cbor.MapBuilder.init(a);
+            for (x.request.headers) |e| try h.put(e.name, cbor.string(e.value));
+            var r = cbor.MapBuilder.init(a);
+            try r.put("method", cbor.string(x.request.method));
+            try r.put("path", cbor.string(x.request.path));
+            try r.put("query", cbor.string(x.request.query));
+            try r.put("headers", h.value());
+            try r.put("body", .{ .bytes = x.request.body });
+            try m.put("request", r.value());
+            if (x.identity) |k| try m.put("identity", .{ .bytes = try a.dupe(u8, &k) });
+        },
+        .refuse => |r| {
+            var x = cbor.MapBuilder.init(a);
+            try x.put("status", cbor.int(r.status));
+            try x.put("code", cbor.optStr(r.code));
+            try x.put("reason", cbor.string(r.reason));
+            try m.put("refuse", x.value());
+        },
+    }
+    return m.value();
+}
+
+/// A door's argument: {request: {method, path, query, headers, body}, signature?, row}.
+fn doorInputOf(a: Allocator, v: Value) !DoorInput {
+    if (v != .map) return bad("door argument");
+    const r = v.get("request") orelse return bad("door argument");
+    if (r != .map) return bad("door argument");
+    const sig = v.get("signature");
+    return .{
+        .request = .{
+            .method = try text(r, "method"),
+            .path = try text(r, "path"),
+            .query = try text(r, "query"),
+            .headers = try headersOf(a, r.get("headers")),
+            .body = try bodyOf(r.get("body")),
+        },
+        .signature = if (sig) |x| (if (x == .null) null else x) else null,
+        .row = v.get("row") orelse .null,
+    };
 }
 
 fn selfOf(a: Allocator, in: Value) !Self {
@@ -1276,8 +1405,24 @@ const Spec = .{
     .classes = .{ .counter = Class(Counter, .{ .start = cStart, .next = cNext }), .bad = Class(Counter, .{ .start = cBad }), .typed = Class(Counter, .{ .start = tStart, .decoded = tDecoded }) },
     .checks = .{ .passa = passA, .typed = tCheck },
     .reads = .{ .readit = readIt },
+    .doors = .{ .bare = doors.noHeaders, .keeps = keepsDoor },
     .calls = .{ .callit = callIt },
 };
+
+/// A test door: keeps the header `x-keep` alone and names the key `x-who` holds (hex) as the
+/// identity; refuses 418 a request with no `x-keep`.
+fn keepsDoor(_: *Door, in: DoorInput) anyerror!DoorAnswer {
+    const keep = header(in.request.headers, "x-keep") orelse return .{ .refuse = .{ .status = 418, .code = "ERR_KEEP", .reason = "no x-keep" } };
+    var r = in.request;
+    r.headers = &.{.{ .name = "x-keep", .value = keep }};
+    var id: ?[33]u8 = null;
+    if (header(in.request.headers, "x-who")) |w| {
+        var k: [33]u8 = undefined;
+        _ = std.fmt.hexToBytes(&k, w) catch return .{ .refuse = .{ .status = 400, .reason = "x-who" } };
+        id = k;
+    }
+    return .{ .admit = .{ .request = r, .identity = id } };
+}
 
 fn stepInput(a: Allocator, class: []const u8, method: []const u8, fb: ?[]const u8, arrival: Value) !Value {
     var m = cbor.MapBuilder.init(a);
@@ -1301,7 +1446,7 @@ fn requestArrival(a: Allocator, body: []const u8, sender: ?[33]u8) !Value {
     if (sender) |k| {
         var s = cbor.MapBuilder.init(a);
         try s.put("key", .{ .bytes = try a.dupe(u8, &k) });
-        try s.put("scheme", cbor.string("signed"));
+        try s.put("scheme", cbor.string("kernel.signed"));
         try q.put("sender", s.value());
     }
     try q.put("passed", .{ .array = try a.dupe(Value, &.{ cbor.string("a"), .null }) });
@@ -1357,7 +1502,7 @@ test "the arrival: the four kinds decode" {
     try testing.expectEqualStrings("hi", r.kind.request.body);
     try testing.expectEqualStrings("yes", header(r.kind.request.headers, "X-THING").?);
     try testing.expectEqualSlices(u8, &key, &r.kind.request.sender.?.key);
-    try testing.expectEqualStrings("signed", r.kind.request.sender.?.scheme);
+    try testing.expectEqualStrings("kernel.signed", r.kind.request.sender.?.scheme);
     try testing.expectEqualStrings("a", r.kind.request.passed[0].?.string);
     try testing.expect(r.kind.request.passed[1] == null);
 
@@ -1374,13 +1519,13 @@ test "the arrival: the four kinds decode" {
     // A delivery whose door proved a sender: the firing carries it.
     var sd = cbor.MapBuilder.init(a);
     try sd.put("key", .{ .bytes = &key });
-    try sd.put("scheme", cbor.string("signed"));
+    try sd.put("scheme", cbor.string("kernel.signed"));
     try f.put("sender", sd.value());
     var fb = cbor.MapBuilder.init(a);
     try fb.put("firing", f.value());
     const fs = try arrivalOf(a, fb.value());
     try testing.expectEqualSlices(u8, &key, &fs.kind.firing.sender.?.key);
-    try testing.expectEqualStrings("signed", fs.kind.firing.sender.?.scheme);
+    try testing.expectEqualStrings("kernel.signed", fs.kind.firing.sender.?.scheme);
 
     var l = cbor.MapBuilder.init(a);
     try l.put("value", cbor.int(3));
@@ -1629,6 +1774,62 @@ test "program: a check's verdict, a read's request, a call's input" {
     try cl.put("fn", cbor.string("other"));
     try testing.expectError(error.Reported, dispatch(Spec, a, cl.value()));
     try testing.expectEqualStrings("no check or function other in this program", sk.errorText(error.Reported));
+}
+
+test "doors: a door call is handed the request as it arrived and answers the request it built (and an identity), or a refusal; the SDK's no-headers door keeps no header" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const key = [_]u8{3} ++ [_]u8{9} ** 32;
+    var h = cbor.MapBuilder.init(a);
+    try h.put("x-keep", cbor.string("k"));
+    try h.put("user-agent", cbor.string("ua"));
+    try h.put("x-who", cbor.string(try std.fmt.allocPrint(a, "{x}", .{&key})));
+    var r = cbor.MapBuilder.init(a);
+    try r.put("method", cbor.string("POST"));
+    try r.put("path", cbor.string("/@h/p"));
+    try r.put("query", cbor.string("?q"));
+    try r.put("headers", h.value());
+    try r.put("body", .{ .bytes = "b" });
+    var arg = cbor.MapBuilder.init(a);
+    try arg.put("request", r.value());
+    try arg.put("row", .{ .map = &.{} });
+    var in = cbor.MapBuilder.init(a);
+    try in.put("kind", cbor.string("call"));
+    try in.put("fn", cbor.string("keeps"));
+    try in.put("door", .{ .bool = true });
+    try in.put("arg", .{ .bytes = try cbor.encode(a, arg.value()) });
+    const got = try dispatch(Spec, a, in.value());
+    const built = got.get("request").?;
+    try testing.expectEqualStrings("/@h/p", built.get("path").?.string);
+    try testing.expectEqualStrings("?q", built.get("query").?.string);
+    try testing.expectEqualStrings("b", built.get("body").?.bytes);
+    try testing.expectEqual(@as(usize, 1), built.get("headers").?.map.len);
+    try testing.expectEqualStrings("k", built.get("headers").?.get("x-keep").?.string);
+    try testing.expectEqualSlices(u8, &key, got.get("identity").?.bytes);
+    // The SDK's no-headers door: no headers, no identity.
+    try in.put("fn", cbor.string("bare"));
+    const bare = try dispatch(Spec, a, in.value());
+    try testing.expectEqual(@as(usize, 0), bare.get("request").?.get("headers").?.map.len);
+    try testing.expectEqualStrings("POST", bare.get("request").?.get("method").?.string);
+    try testing.expect(bare.get("identity") == null);
+    // A refusal.
+    var none = cbor.MapBuilder.init(a);
+    try none.put("method", cbor.string("GET"));
+    try none.put("path", cbor.string("/"));
+    try none.put("query", cbor.string(""));
+    try none.put("headers", .{ .map = &.{} });
+    try none.put("body", .{ .bytes = "" });
+    try arg.put("request", none.value());
+    try in.put("arg", .{ .bytes = try cbor.encode(a, arg.value()) });
+    try in.put("fn", cbor.string("keeps"));
+    const no = (try dispatch(Spec, a, in.value())).get("refuse").?;
+    try testing.expectEqual(@as(i128, 418), no.get("status").?.int);
+    try testing.expectEqualStrings("ERR_KEEP", no.get("code").?.string);
+    // A name that is no door of the program, called as a door.
+    try in.put("fn", cbor.string("passa"));
+    try testing.expectError(error.Reported, dispatch(Spec, a, in.value()));
+    try testing.expectEqualStrings("no door or function passa in this program", sk.errorText(error.Reported));
 }
 
 test "Next and the step output: done, and wait's CIDs and method" {

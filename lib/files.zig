@@ -35,9 +35,9 @@
 //!              404 no such file; 405 any other method (`Allow: GET, HEAD`)
 //! The ETag is the SHA-256 of the file's bytes, hex, in quotes (E8: data the
 //! handler computed, not a store hash): the same bytes answer the same ETag
-//! in any instance and any directory. (skein next keeps only the headers a
-//! request signs, so `If-None-Match` does not reach a handler there today: the
-//! 304 is answered only where a host hands that header in.)
+//! in any instance and any directory. `If-None-Match` reaches the handler
+//! through a row whose door keeps it (a read row that names no door gets the
+//! kernel's default door, which keeps every header).
 const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
