@@ -1411,10 +1411,10 @@ const Spec = .{
 
 /// A test door: keeps the header `x-keep` alone and names the key `x-who` holds (hex) as the
 /// identity; refuses 418 a request with no `x-keep`.
-fn keepsDoor(_: *Door, in: DoorInput) anyerror!DoorAnswer {
+fn keepsDoor(d: *Door, in: DoorInput) anyerror!DoorAnswer {
     const keep = header(in.request.headers, "x-keep") orelse return .{ .refuse = .{ .status = 418, .code = "ERR_KEEP", .reason = "no x-keep" } };
     var r = in.request;
-    r.headers = &.{.{ .name = "x-keep", .value = keep }};
+    r.headers = try d.a.dupe(Header, &.{.{ .name = "x-keep", .value = keep }});
     var id: ?[33]u8 = null;
     if (header(in.request.headers, "x-who")) |w| {
         var k: [33]u8 = undefined;
