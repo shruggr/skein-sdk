@@ -146,7 +146,7 @@ Each function is handed a context. Every context has `a` (an allocator for the r
   null).
 - `sk.Request`: `{method, path, query, headers, body, sender: ?{key, scheme}, passed, id}`. `headers`
   are the ones the row's door kept; `sender` is the key the row's door proved, `scheme` that door's name
-  (`kernel.brc104`, `kernel.signed`, `<app>.<fn>`). `body` is
+  (`kernel.brc104`, `kernel.full`, `<app>.<fn>`). `body` is
   bytes. `passed` is what each of the row's checks passed on, in order. A row that names
   `kernel.beef` names the BEEF type (`type`, below): its body is the BEEF object, which the chain
   checked, and kernel.beef's entry in `passed` is the chain's pass.
@@ -162,7 +162,7 @@ Each function is handed a context. Every context has `a` (an allocator for the r
 - `sk.Firing`: `{name, record, passed, id, sender}`: a fact that started the thread (`on`, an event
   row, or a subscription's delivery from another instance). For a delivery, `name` is the route,
   `record` is `{source, name, version, cid, record}`, and `sender` is who the route's door proved when
-  the fact is a request record (e.g. a `kernel.signed` signature part that verifies), else null. An
+  the fact is a request record (e.g. a `kernel.full` signature part that verifies), else null. An
   `on` or an event row's firing has no sender.
 - `sk.CheckInput`: the request's fields and the `row`; for a delivery, `firing` and `sender`; for an
   event row, `firing`.

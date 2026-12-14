@@ -135,7 +135,7 @@ pub const Id = struct {
 pub const Self = struct { handle: []const u8, identity: ?[33]u8 };
 pub const Header = struct { name: []const u8, value: []const u8 };
 /// A request's proven sender: its key, and `scheme` the name of the door that proved it (the row's
-/// door: "kernel.brc104", "kernel.signed", or an app's "<app>.<fn>").
+/// door: "kernel.brc104", "kernel.full", or an app's "<app>.<fn>").
 pub const Sender = struct { key: [33]u8, scheme: []const u8 };
 pub const Failure = struct { kind: []const u8, message: []const u8 };
 /// How a waited-on thread ended: its done value, or its failure.
@@ -576,7 +576,7 @@ pub const Read = struct {
 /// type maps and the checks and the handler see. It may name an identity (the proven sender the row's
 /// role is gated with); a door of an app does no key work (it has no way to ask the wallet). It runs
 /// as a check runs: deterministic, it looks up, reads and calls, and writes nothing. The kernel's own
-/// doors are `kernel.brc104` and `kernel.signed` (a row that names no door gets `kernel.signed`).
+/// doors are `kernel.brc104` and `kernel.full` (a row that names no door gets `kernel.full`).
 pub const Door = struct {
     a: Allocator,
 
@@ -1446,7 +1446,7 @@ fn requestArrival(a: Allocator, body: []const u8, sender: ?[33]u8) !Value {
     if (sender) |k| {
         var s = cbor.MapBuilder.init(a);
         try s.put("key", .{ .bytes = try a.dupe(u8, &k) });
-        try s.put("scheme", cbor.string("kernel.signed"));
+        try s.put("scheme", cbor.string("kernel.full"));
         try q.put("sender", s.value());
     }
     try q.put("passed", .{ .array = try a.dupe(Value, &.{ cbor.string("a"), .null }) });
@@ -1502,7 +1502,7 @@ test "the arrival: the four kinds decode" {
     try testing.expectEqualStrings("hi", r.kind.request.body);
     try testing.expectEqualStrings("yes", header(r.kind.request.headers, "X-THING").?);
     try testing.expectEqualSlices(u8, &key, &r.kind.request.sender.?.key);
-    try testing.expectEqualStrings("kernel.signed", r.kind.request.sender.?.scheme);
+    try testing.expectEqualStrings("kernel.full", r.kind.request.sender.?.scheme);
     try testing.expectEqualStrings("a", r.kind.request.passed[0].?.string);
     try testing.expect(r.kind.request.passed[1] == null);
 
@@ -1519,13 +1519,13 @@ test "the arrival: the four kinds decode" {
     // A delivery whose door proved a sender: the firing carries it.
     var sd = cbor.MapBuilder.init(a);
     try sd.put("key", .{ .bytes = &key });
-    try sd.put("scheme", cbor.string("kernel.signed"));
+    try sd.put("scheme", cbor.string("kernel.full"));
     try f.put("sender", sd.value());
     var fb = cbor.MapBuilder.init(a);
     try fb.put("firing", f.value());
     const fs = try arrivalOf(a, fb.value());
     try testing.expectEqualSlices(u8, &key, &fs.kind.firing.sender.?.key);
-    try testing.expectEqualStrings("kernel.signed", fs.kind.firing.sender.?.scheme);
+    try testing.expectEqualStrings("kernel.full", fs.kind.firing.sender.?.scheme);
 
     var l = cbor.MapBuilder.init(a);
     try l.put("value", cbor.int(3));

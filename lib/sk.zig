@@ -164,7 +164,7 @@ pub fn subscriptionRecord(a: Allocator, route: []const u8, end: bool) !Value {
 /// `route` is live and the version is newer than the one the route took last (else 409, and that
 /// delivery is done) — bookkeeping that proves nothing. From an instance the fact is then passed in
 /// AS A REQUEST TO `route`, which names a request row (its path), and meets that row's door: a fact
-/// that is a request record is handed to the door (the default door, `kernel.signed`: a signature
+/// that is a request record is handed to the door (the default door, `kernel.full`: a signature
 /// part that verifies is admitted once and its signer is the sender); anything else has no sender
 /// and gets in only at a row whose role is `anyone`, judged by its checks. The checks and the handler get a firing {name: route, record: {source, name, version,
 /// cid, record}, sender}. A refusal ends a delivery; nothing is offered again. No order is promised:
