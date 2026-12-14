@@ -166,7 +166,10 @@ Each function is handed a context. Every context has `a` (an allocator for the r
   `on` or an event row's firing has no sender.
 - `sk.CheckInput`: the request's fields and the `row`; for a delivery, `firing` and `sender`; for an
   event row, `firing`.
-- `sk.Verdict`: `.pass = ?Value` or `.refuse = sk.Refuse{status, code?, reason}`.
+- `sk.Verdict`: `.pass = ?Value`, `.response = sk.Value` (the check answers the request itself: `{status,
+  type?, headers?, body}`, the shape a handler's done value has, given to the client as it is, nothing
+  written) or `.refuse = sk.Refuse{status, code?, reason}` (the standard error, `sk.Refuse.response`:
+  that status, `application/json`, `{"status":"error","code","description"}`, as the kernel's own refusals).
 - `sk.DoorInput`: `{request: sk.DoorRequest, signature: ?Value, row}`: the request as it arrived
   (`{method, path, query, headers, body}`: the path as signed, every header the host gave, names
   lower-cased, the body's bytes) and the record's signature part, if any. `sk.DoorAnswer`: `.admit =

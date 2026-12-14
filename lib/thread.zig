@@ -6,8 +6,9 @@
 //! One WASI run per step: `program` reads the input, finds the class and the method, decodes the
 //! fields (zeroed on the first step, `start`) and the arrival, runs the method and writes
 //! `{fields, next}`. A wait names the threads and the method that runs once all of them are at rest,
-//! with their outcomes in the wait's order (`continuation`). A check answers a Verdict; a read row's
-//! function answers {status, type?, headers?, body}; a called function (app to app) answers a value.
+//! with their outcomes in the wait's order (`continuation`). A check answers a Verdict (pass, or the
+//! request's answer itself); a read row's function answers {status, type?, headers?, body}; a called
+//! function (app to app) answers a value.
 //!
 //! What a check's pass guarantees: a check's reads are held at the ADMITTING step only — that step's
 //! write is refused, and the checks run again, if a fact a check read changed before it lands. The
@@ -465,7 +466,36 @@ fn emptyBody(comptime B: type) B {
     return std.mem.zeroes(B);
 }
 
-pub const Refuse = struct { status: u16, code: ?[]const u8 = null, reason: []const u8 };
+pub const Refuse = struct {
+    status: u16,
+    code: ?[]const u8 = null,
+    reason: []const u8,
+
+    /// The standard error as a response (a check's `.refuse`; any answer with no shape of its own):
+    /// {status, type: "application/json", headers: {}, body: the JSON bytes
+    /// {"status":"error","code":<code>,"description":<reason>}} (`code` left out when there is none)
+    /// — byte for byte the kernel's own refusals (skein kernel-zig scheduler.zig Refusal.response),
+    /// its strings written as JSON.stringify writes them (std's encodeJsonString, as the kernel's
+    /// json.quote).
+    pub fn response(r: Refuse, a: Allocator) !Value {
+        var w: std.Io.Writer.Allocating = .init(a);
+        w.writer.writeAll("{\"status\":\"error\",") catch return error.OutOfMemory;
+        if (r.code) |c| {
+            w.writer.writeAll("\"code\":") catch return error.OutOfMemory;
+            std.json.Stringify.encodeJsonString(c, .{}, &w.writer) catch return error.OutOfMemory;
+            w.writer.writeByte(',') catch return error.OutOfMemory;
+        }
+        w.writer.writeAll("\"description\":") catch return error.OutOfMemory;
+        std.json.Stringify.encodeJsonString(r.reason, .{}, &w.writer) catch return error.OutOfMemory;
+        w.writer.writeByte('}') catch return error.OutOfMemory;
+        var m = cbor.MapBuilder.init(a);
+        try m.put("status", cbor.int(r.status));
+        try m.put("type", cbor.string("application/json"));
+        try m.put("headers", .{ .map = &.{} });
+        try m.put("body", .{ .bytes = w.written() });
+        return m.value();
+    }
+};
 /// What `submit` hands the chain, crossing as dag-cbor {beef: <object>} | {proof: {txid, bump}} |
 /// {header: bytes(80)}:
 ///   beef    a BEEF object (its dag-cbor): an `sk.Value` as a row of the BEEF type hands it, or
@@ -533,9 +563,11 @@ pub const Passed = struct {
 };
 /// What `submit` came to: passed, or the chain's refusal as it is.
 pub const Submitted = union(enum) { pass: Passed, refused: Refuse };
-/// A check's answer: pass, handing `value` on to the handler (`passed`), or refuse. A pass holds
-/// at the admitting step only (the header).
-pub const Verdict = union(enum) { pass: ?Value, refuse: Refuse };
+/// A check's answer: pass, handing `value` on to the handler (`passed`); or the request's answer,
+/// nothing written — `response`, the check's own {status, type?, headers?, body} (the shape a
+/// handler's done value has), given to the client as it is, or `refuse`, the standard error
+/// (`Refuse.response`). A pass holds at the admitting step only (the header).
+pub const Verdict = union(enum) { pass: ?Value, refuse: Refuse, response: Value };
 
 /// A read row's context: the instance and the row. It looks up, reads and calls; it writes nothing.
 pub const Read = struct {
@@ -940,18 +972,14 @@ pub fn output(a: Allocator, fields_bytes: []const u8, next: Next) !Value {
     return m.value();
 }
 
-/// {pass: value | null} | {refuse: {status, code?, reason}}.
+/// {pass: value | null} | {response: {status, type?, headers?, body}} (`refuse`: the standard error,
+/// Refuse.response).
 pub fn verdictValue(a: Allocator, v: Verdict) !Value {
     var m = cbor.MapBuilder.init(a);
     switch (v) {
         .pass => |x| try m.list.append(.{ .key = "pass", .value = x orelse .null }),
-        .refuse => |r| {
-            var x = cbor.MapBuilder.init(a);
-            try x.put("status", cbor.int(r.status));
-            try x.put("code", cbor.optStr(r.code));
-            try x.put("reason", cbor.string(r.reason));
-            try m.put("refuse", x.value());
-        },
+        .refuse => |r| try m.list.append(.{ .key = "response", .value = try r.response(a) }),
+        .response => |x| try m.list.append(.{ .key = "response", .value = x }),
     }
     return m.value();
 }
@@ -1367,6 +1395,18 @@ fn passA(c: *Check, in: CheckInput) anyerror!Verdict {
     return .{ .pass = cbor.string(header(in.headers, "X-Thing") orelse "") };
 }
 
+/// A check answering the request itself: 200, its own JSON body and a header.
+fn answersIt(c: *Check, _: CheckInput) anyerror!Verdict {
+    var h = cbor.MapBuilder.init(c.a);
+    try h.put("x-check", cbor.string("1"));
+    var m = cbor.MapBuilder.init(c.a);
+    try m.put("status", cbor.int(200));
+    try m.put("type", cbor.string("application/json"));
+    try m.put("headers", h.value());
+    try m.put("body", .{ .bytes = "{\"outputs\":[]}" });
+    return .{ .response = m.value() };
+}
+
 fn readIt(r: *Read, q: Request) anyerror!Value {
     var m = cbor.MapBuilder.init(r.a);
     try m.put("path", cbor.string(q.path));
@@ -1403,7 +1443,7 @@ fn tCheck(c: *Check, in: CheckInputOf(Value)) anyerror!Verdict {
 
 const Spec = .{
     .classes = .{ .counter = Class(Counter, .{ .start = cStart, .next = cNext }), .bad = Class(Counter, .{ .start = cBad }), .typed = Class(Counter, .{ .start = tStart, .decoded = tDecoded }) },
-    .checks = .{ .passa = passA, .typed = tCheck },
+    .checks = .{ .passa = passA, .typed = tCheck, .answers = answersIt },
     .reads = .{ .readit = readIt },
     .doors = .{ .bare = doors.noHeaders, .keeps = keepsDoor },
     .calls = .{ .callit = callIt },
@@ -1730,12 +1770,24 @@ test "program: a check's verdict, a read's request, a call's input" {
     var unsigned = cbor.MapBuilder.init(a);
     for (arg.value().map) |e| if (!eql(u8, e.key, "sender")) try unsigned.put(e.key, e.value);
     try in.put("arg", .{ .bytes = try cbor.encode(a, unsigned.value()) });
-    const r = (try dispatch(Spec, a, in.value())).get("refuse").?;
+    // `.refuse`: the SDK's standard error, as the check's response ({refuse} is no answer on the wire).
+    const out = try dispatch(Spec, a, in.value());
+    try testing.expect(out.get("refuse") == null);
+    const r = out.get("response").?;
     try testing.expectEqual(@as(i128, 401), r.get("status").?.int);
-    try testing.expectEqualStrings("ERR_UNSIGNED", r.get("code").?.string);
-    try testing.expectEqualStrings("unsigned", r.get("reason").?.string);
+    try testing.expectEqualStrings("application/json", r.get("type").?.string);
+    try testing.expectEqual(@as(usize, 0), r.get("headers").?.map.len);
+    try testing.expectEqualStrings("{\"status\":\"error\",\"code\":\"ERR_UNSIGNED\",\"description\":\"unsigned\"}", Value.bytesOf(r.get("body")).?);
     try testing.expect((try verdictValue(a, .{ .pass = null })).get("pass").? == .null);
-    try testing.expect((try verdictValue(a, .{ .refuse = .{ .status = 400, .reason = "x" } })).get("refuse").?.get("code") == null);
+    try testing.expectEqualStrings("{\"status\":\"error\",\"description\":\"x\"}", Value.bytesOf((try verdictValue(a, .{ .refuse = .{ .status = 400, .reason = "x" } })).get("response").?.get("body")).?);
+    // `.response`: the check's own answer, as it is.
+    try in.put("fn", cbor.string("answers"));
+    const own = (try dispatch(Spec, a, in.value())).get("response").?;
+    try testing.expectEqual(@as(i128, 200), own.get("status").?.int);
+    try testing.expectEqualStrings("application/json", own.get("type").?.string);
+    try testing.expectEqualStrings("1", own.get("headers").?.get("x-check").?.string);
+    try testing.expectEqualStrings("{\"outputs\":[]}", Value.bytesOf(own.get("body")).?);
+    try testing.expectEqual(@as(usize, 4), own.map.len);
     // A read: the request with its passed list.
     var rd = cbor.MapBuilder.init(a);
     try rd.put("kind", cbor.string("call"));
@@ -1774,6 +1826,20 @@ test "program: a check's verdict, a read's request, a call's input" {
     try cl.put("fn", cbor.string("other"));
     try testing.expectError(error.Reported, dispatch(Spec, a, cl.value()));
     try testing.expectEqualStrings("no check or function other in this program", sk.errorText(error.Reported));
+}
+
+test "Refuse.response: the standard error, byte for byte the kernel's own refusal (skein scheduler.zig Refusal.response) — JSON.stringify's escaping, no code when there is none, type application/json, headers {}" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try (Refuse{ .status = 418, .code = "ERR_\"Q\"", .reason = "no \"row\"\\\n\x01é\xff" }).response(a);
+    try testing.expectEqual(@as(i128, 418), r.get("status").?.int);
+    try testing.expectEqualStrings("application/json", r.get("type").?.string);
+    try testing.expectEqual(@as(usize, 0), r.get("headers").?.map.len);
+    try testing.expectEqualStrings("{\"status\":\"error\",\"code\":\"ERR_\\\"Q\\\"\",\"description\":\"no \\\"row\\\"\\\\\\n\\u0001é\xff\"}", Value.bytesOf(r.get("body")).?);
+    try testing.expectEqual(@as(usize, 4), r.map.len);
+    const none = try (Refuse{ .status = 404, .reason = "no \"row\"\n" }).response(a);
+    try testing.expectEqualStrings("{\"status\":\"error\",\"description\":\"no \\\"row\\\"\\n\"}", Value.bytesOf(none.get("body")).?);
 }
 
 test "doors: a door call is handed the request as it arrived and answers the request it built (and an identity), or a refusal; the SDK's no-headers door keeps no header" {
