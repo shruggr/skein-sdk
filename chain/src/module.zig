@@ -23,14 +23,16 @@
 //!             and the proofs it carries
 //!   checkBeef one BEEF object whole (the host's chain check): the check and its recording from the
 //!             same reads — the pass and the part
+//!   follow    the follow-on of a header write that landed (its owed roots): the proofs recorded
+//!             under them read again and stated as `headers` states them
 //!   bump      a transaction proven on our best chain: its BUMP's bytes (the host's proof message)
 //!   spendBeef an output's proven spender: its Atomic BEEF with its BUMP (the host's spend message)
 //!
 //! PROVEN (`prove`): `chain/proof/tx/<txid>` names the BUMP record, and `chain/spend/<txid>.<vout>`
 //! the transaction for each output it spends. A BEEF may spend an output an unproven transaction
-//! held here spends too (both are recorded; the proof decides); it may not spend one whose spender is
-//! proven on our best chain (ERR_SPENT), nor one another of its own transactions spends
-//! (ERR_CONFLICT).
+//! held here spends too (both are recorded; the proof decides); no unproven transaction of it, held or
+//! new, may spend one whose spender is proven on our best chain (ERR_SPENT), nor one another of its own
+//! transactions spends (ERR_CONFLICT).
 //!
 //! Every root compared with our header is a reliance on that height's header fact; every fact a
 //! writing method reads is a reliance (a write over it, or a fact a decision stood on, refuses the
@@ -372,8 +374,11 @@ pub const Taken = struct { height: u32, hash: [32]u8, root: [32]u8, time: u32, b
 
 pub const Failure = struct { code: []const u8, reason: []const u8 };
 
+/// The follow-on a header write owes: the roots it replaced and the roots it took (`follow`).
+pub const Owed = struct { replaced: []const RootAt = &.{}, taken: []const RootAt = &.{} };
+
 pub const HeadersOut = union(enum) {
-    ok: struct { result: HeadersResult, part: Part, headers: []const Taken },
+    ok: struct { result: HeadersResult, part: Part, owed: Owed = .{}, headers: []const Taken },
     err: Failure,
 };
 
@@ -440,6 +445,11 @@ pub fn headersRule(a: Allocator, r: Reader, args: HeadersArgs, net: chain.Networ
     const ok = struct {
         fn f(rs: HeadersResult, vw: *View, tk: []const Taken) !HeadersOut {
             return .{ .ok = .{ .result = rs, .part = try vw.part(), .headers = tk } };
+        }
+    }.f;
+    const owing = struct {
+        fn f(rs: HeadersResult, vw: *View, tk: []const Taken, ow: Owed) !HeadersOut {
+            return .{ .ok = .{ .result = rs, .part = try vw.part(), .owed = ow, .headers = tk } };
         }
     }.f;
     if (args.raws.len == 0) return try ok(res, &v, taken_out.items);
@@ -533,7 +543,41 @@ pub fn headersRule(a: Allocator, r: Reader, args: HeadersArgs, net: chain.Networ
             if (try held(&v, txid)) try unprove(&v, txid, x.root);
         }
     }
-    return try ok(res, &v, taken_out.items);
+    return try owing(res, &v, taken_out.items, .{ .replaced = replaced.items, .taken = taken.items });
+}
+
+// ---------------------------------------------------------------- the follow-on
+
+/// The follow-on of a header write that has landed (its owed roots): what `headers` states for the
+/// proofs recorded under those roots, read again — a proof recorded between that write's reads and the
+/// write itself is not in it. Each root taken that is still our best chain's at its height: the held
+/// transactions recorded under it proven (`prove`); then each root replaced that is not our best
+/// chain's at its height now: those proven under it stated stale (`unprove`). Every header compared is
+/// a reliance; nothing already so is stated again.
+pub fn follow(a: Allocator, r: Reader, owed: Owed) !Part {
+    var v = View.init(a, r, true);
+    for (owed.taken) |x| {
+        if (!try bestRoot(&v, x)) continue;
+        for (try v.under(try facts.proofRootPrefix(a, x.root))) |p| {
+            const txid = facts.tailHash(p.name) orelse return error.BadRecord;
+            if (try held(&v, txid)) try prove(&v, txid, x.root, p.cid);
+        }
+    }
+    for (owed.replaced) |x| {
+        if (try bestRoot(&v, x)) continue;
+        for (try v.under(try facts.proofRootPrefix(a, x.root))) |p| {
+            const txid = facts.tailHash(p.name) orelse return error.BadRecord;
+            if (try held(&v, txid)) try unprove(&v, txid, x.root);
+        }
+    }
+    return try v.part();
+}
+
+/// Whether `x.root` is our best chain's header's at `x.height` (the header relied on).
+fn bestRoot(v: *View, x: RootAt) !bool {
+    const at = (try v.header(x.height)) orelse return false;
+    const h = at.header orelse return false;
+    return std.mem.eql(u8, &h.root, &x.root);
 }
 
 /// Memory as the header method reads it: `header(h)` and `tip()`, plus block 0 when this call takes it.
@@ -592,8 +636,8 @@ fn refuse(a: Allocator, status: u16, code: []const u8, comptime f: []const u8, a
 /// else NOT_A_BEEF_OBJECT); every BUMP's root our header's at its height; every transaction no BUMP
 /// proves spends only transactions before it in the BEEF or held here, its scripts
 /// verified under the node's word for each input; a txid-only entry only for a transaction held
-/// (spv.zig); no output a new unproven transaction spends is spent by a transaction proven on our best
-/// chain (ERR_SPENT), nor by another of this BEEF (ERR_CONFLICT).
+/// (spv.zig); no output an unproven transaction of the BEEF (held here or new) spends is spent by a
+/// transaction proven on our best chain (ERR_SPENT), nor by another of this BEEF (ERR_CONFLICT).
 pub fn pointerOf(a: Allocator, r: Reader, obj: Value) !Pointed {
     const b = record.parseObject(a, obj) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -657,11 +701,11 @@ pub fn pointerOf(a: Allocator, r: Reader, obj: Value) !Pointed {
                 return refuse(a, 409, "ERR_HELD", "NotHeld: {s}, the source of an input of {s}, is not held here", .{ &hdr.toHex(src), &hdr.toHex(e.txid) });
         }
     }
-    // Spends: no output a new unproven transaction spends is spent by a transaction proven on our best
-    // chain, nor by another new unproven one of this BEEF.
+    // Spends: no output an unproven transaction of this BEEF (held here or new) spends is spent by a
+    // transaction proven on our best chain, nor by another unproven one of this BEEF.
     var claimed: std.AutoHashMapUnmanaged([36]u8, [32]u8) = .empty;
-    for (b.entries, fresh, got.proven) |e, f, p| {
-        if (!f or p) continue;
+    for (b.entries, got.proven) |e, p| {
+        if (p or e.raw == null) continue;
         for (e.tx.?.inputs) |in| {
             const src = in.previous_outpoint.txid.bytes;
             const vout = in.previous_outpoint.index;
@@ -796,8 +840,8 @@ pub fn recordBeef(a: Allocator, r: Reader, pointer: []const u8, blocks: read.Blo
         }
     }
     var claimed: std.AutoHashMapUnmanaged([36]u8, [32]u8) = .empty;
-    for (b.entries, fresh, proven) |e, f, p| {
-        if (!f or p) continue;
+    for (b.entries, proven) |e, p| {
+        if (p or e.raw == null) continue;
         for (e.tx.?.inputs) |in| {
             const src = in.previous_outpoint.txid.bytes;
             const vout = in.previous_outpoint.index;

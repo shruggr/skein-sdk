@@ -1067,6 +1067,11 @@ test "G4: two unproven spends of one output both land (no refusal for an unprove
     try std.testing.expectEqual(@as(u16, 409), again.status);
     try std.testing.expectEqualStrings("ERR_SPENT", again.code);
     try std.testing.expect(contains(again.reason, &hdr.toHex(x.txid)));
+    // y's BEEF again: y is held and unproven, and the output's spender, x, is proven: refused ERR_SPENT
+    // too (the check runs for every unproven transaction of a BEEF, held or new; item 579).
+    const yagain = (try w.h.submit(a, by)).?;
+    try std.testing.expectEqualStrings("ERR_SPENT", yagain.code);
+    try std.testing.expect(contains(yagain.reason, &hdr.toHex(x.txid)));
     // Two of one BEEF spend one output.
     const q1 = try spend(a, z, &.{0}, 0x54);
     const q2 = try spend(a, z, &.{0}, 0x55);
@@ -1131,6 +1136,51 @@ test "a reorg: the proof under the replaced root stated stale (chain/proof/tx an
     try std.testing.expect((try w.h.proof(a, x.txid, try pathOf(a, h, &leaves, 1))) == .ok);
     try std.testing.expect(try w.h.proven(a, x.txid));
     try expectNoRaw(&w.h);
+}
+
+test "the follow-on: proofs recorded between a header write's reads and the write — under the root it replaced, stated stale by the follow-on; under a root it took, proven by it; run again, nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try World.init(a);
+    const m = try minedFund(&w, 0xd, 2);
+    const t = try spend(a, m.tx, &.{0}, 0xd1);
+    const u = try spend(a, m.tx, &.{1}, 0xd2);
+    try w.submit(try beefV2(a, t.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = t } }));
+    try w.submit(try beefV2(a, u.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = u } }));
+    const ha = w.hs.height();
+    // A block holding t, taken.
+    const tl = [_][32]u8{ t.txid, filler(0xd1) };
+    const h = try w.block(&tl);
+    // A heavier branch from ha, its first block holding u: its header write made from the chain as it
+    // stands, not yet written.
+    w.hs.fork(ha);
+    const ul = [_][32]u8{ u.txid, filler(0xd2) };
+    const r1 = try a.dupe(u8, try w.hs.next(try rootOf(a, &ul)));
+    const r2 = try a.dupe(u8, try w.hs.empty());
+    const net = (try read.network(w.h.reader(), a)).?;
+    const out = (try module.headersRule(a, w.h.reader(), .{ .from = ha + 1, .raws = &.{ r1, r2 } }, net, net.rule())).ok;
+    try std.testing.expectEqual(@as(usize, 1), out.owed.replaced.len);
+    try std.testing.expectEqual(@as(usize, 2), out.owed.taken.len);
+    // Between its reads and its write: t's proof under the root about to be replaced (our best chain's
+    // now: proven), u's under the root about to be taken (not ours yet: recorded under it only).
+    try std.testing.expect((try w.h.proof(a, t.txid, try pathOf(a, h, &tl, 0))) == .ok);
+    try std.testing.expect(try w.h.proven(a, t.txid));
+    try std.testing.expect((try w.h.proof(a, u.txid, try pathOf(a, h, &ul, 0))) == .ok);
+    try std.testing.expect((try w.h.proofRecord(a, u.txid)) == null);
+    // The header write lands; it did not see them: t still names its proof, u has none.
+    try w.h.commit(out.part);
+    try std.testing.expect((try w.h.proofRecord(a, t.txid)) != null);
+    try std.testing.expect((try w.h.proofRecord(a, u.txid)) == null);
+    // The follow-on of what it owes: t's proof and its spend stale (the zero hashes); u proven, its
+    // spend named.
+    try w.h.commit(try module.follow(a, w.h.reader(), out.owed));
+    try std.testing.expectEqualSlices(u8, facts.zero(.dag_cbor), (try w.h.latest(a, try facts.proofTxName(a, t.txid))).?.cid);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &(try w.h.spentBy(a, m.tx.txid, 0)).?);
+    try std.testing.expect(try w.h.proven(a, u.txid));
+    try std.testing.expectEqualSlices(u8, &u.txid, &(try w.h.spentBy(a, m.tx.txid, 1)).?);
+    // Run again: nothing to state.
+    try std.testing.expectEqual(@as(usize, 0), (try module.follow(a, w.h.reader(), out.owed)).writes.len);
 }
 
 test "a proof: refused when not held (404) or malformed, trailing, conflicting or not covering it (422); a path covering a held sibling proves both; from a check, a root not our best chain's refused (nothing written), from the host recorded under its root" {
