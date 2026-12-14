@@ -74,18 +74,48 @@ pub const ThreadId = struct {
 };
 
 /// The ID of something the kernel handed (runtime stage B, objects): a request's package, a fact's
-/// content — its CID (dag-cbor CIDv1, sha2-256; 36 bytes), opaque. `state` answers one; `stateId`
-/// lists one under a name with nothing stored, when the kernel handed it into the step (the step's
-/// request or firing `id`, a `facts` row's `id`, what the step stated, the thread's opening arrival).
+/// content — its CID, opaque: dag-cbor (CIDv1, sha2-256; 36 bytes), or a bitcoin block's or
+/// transaction's (`bitcoin-block` / `bitcoin-tx`, double sha2-256; 37 bytes: a typed BEEF hands each
+/// transaction's). `state` answers one; `stateId` lists one under a name with nothing stored, when the
+/// kernel handed it into the step (the step's request or firing `id`, a `facts` row's `id`, what the
+/// step stated, the ids a typed arrival's type resolved, the thread's opening arrival) or when it is
+/// a ZERO HASH (`zero`: the digest all zero, "nothing is there").
 pub const Id = struct {
-    bytes: [36]u8,
+    buf: [37]u8,
+    len: u8,
 
-    /// The id a CID names, or null when it is not a dag-cbor CIDv1 sha2-256 one.
+    /// The codecs an ID's CID is in.
+    pub const Codec = enum { dag_cbor, bitcoin_block, bitcoin_tx };
+
+    const dag_cbor_prefix = [_]u8{ 0x01, 0x71, 0x12, 0x20 };
+    const block_prefix = [_]u8{ 0x01, 0xb0, 0x01, 0x56, 0x20 };
+    const tx_prefix = [_]u8{ 0x01, 0xb1, 0x01, 0x56, 0x20 };
+
+    /// The id a CID names, or null when it is none of the codecs above.
     pub fn fromCid(c: []const u8) ?Id {
-        if (c.len != 36 or !std.mem.eql(u8, c[0..4], &.{ 0x01, 0x71, 0x12, 0x20 })) return null;
-        var t: Id = undefined;
-        @memcpy(&t.bytes, c);
+        const ok = (c.len == 36 and std.mem.eql(u8, c[0..4], &dag_cbor_prefix)) or
+            (c.len == 37 and (std.mem.eql(u8, c[0..5], &block_prefix) or std.mem.eql(u8, c[0..5], &tx_prefix)));
+        if (!ok) return null;
+        var t: Id = .{ .buf = undefined, .len = @intCast(c.len) };
+        @memcpy(t.buf[0..c.len], c);
         return t;
+    }
+
+    /// The zero hash of a codec: its CID with the digest all zero.
+    pub fn zero(codec: Codec) Id {
+        const p: []const u8 = switch (codec) {
+            .dag_cbor => &dag_cbor_prefix,
+            .bitcoin_block => &block_prefix,
+            .bitcoin_tx => &tx_prefix,
+        };
+        var t: Id = .{ .buf = [_]u8{0} ** 37, .len = @intCast(p.len + 32) };
+        @memcpy(t.buf[0..p.len], p);
+        return t;
+    }
+
+    /// Whether it is a zero hash.
+    pub fn isZero(t: *const Id) bool {
+        return std.mem.allEqual(u8, t.buf[t.len - 32 .. t.len], 0);
     }
 
     /// The id a decoded link names (a `facts` row's `id`, a request's or a firing's): null when `v`
@@ -96,7 +126,7 @@ pub const Id = struct {
 
     /// The CID's bytes.
     pub fn cid(t: *const Id) []const u8 {
-        return &t.bytes;
+        return t.buf[0..t.len];
     }
 };
 
@@ -112,9 +142,9 @@ pub const Outcome = union(enum) { value: Value, failed: Failure };
 /// A request: the payload's fields (the path is the route), its proven sender (absent for an
 /// unsigned request), what each of the row's checks passed on, in row order, and its ID (the
 /// request package's; set on a step's arrival, null in a read). `passed` is what the checks saw at
-/// the admitting step, not a promise that it still holds (the header). On a `kernel.beef` row the
-/// body is the BEEF's exact bytes as sent (the kernel rebuilds them from the blocks it keeps), and
-/// kernel.beef's entry in `passed` is the chain's pass, {txid, version, status} (`Passed.of`).
+/// the admitting step, not a promise that it still holds (the header). On a row naming the chain
+/// app's check `chain.beef`, that check's entry in `passed` is the chain's pass, {txid}
+/// (`Passed.of`).
 ///
 /// `Body`: the body as the row hands it. A row that names no type hands the body's bytes
 /// (`Request`, `Body = []const u8`). A row that names a type (`type: "<CID text of its module>"`)
@@ -250,8 +280,9 @@ pub const Step = struct {
     }
 
     /// State `id` under `name` (this app's own): nothing stored, nothing hashed. The kernel takes
-    /// an ID it handed into this step — the step's request or firing `id`, a `facts` row's `id`
-    /// (its calls' included), what it stated — or the thread's opening arrival's; any other fails.
+    /// an ID it handed into this step — the step's request or firing `id`, the ids a typed arrival's
+    /// type resolved, a `facts` row's `id` (its calls' included), what it stated — or the thread's
+    /// opening arrival's, or a zero hash (`Id.zero`: nothing is there); any other fails.
     pub fn stateId(s: *Step, name: []const u8, id: Id) !void {
         _ = s;
         return kernel.stateId(name, id);
@@ -259,10 +290,10 @@ pub const Step = struct {
 
     /// State a TYPED fact: `bytes` mapped into the store by the type module `type_cid` (the binary
     /// CID of its module, as a row names it: a type's generated `cid`), under `name` (this app's
-    /// own). The kernel runs the module's `map` on the bytes, checks that its `hydrate` gives them
-    /// back, stores the blocks and lists the mapped form under `name`; a read of the fact hands the
-    /// type's object. The stored form's ID comes back; the IDs the object resolved are handed to
-    /// this step. A type's refusal, or bytes that do not come back, fail the import.
+    /// own). The kernel runs the module's `map` on the bytes, checks each block's hash, stores the
+    /// blocks and lists the mapped form under `name`; a read of the fact hands the type's object.
+    /// The stored form's ID comes back; the IDs the object resolved are handed to this step. A
+    /// type's refusal fails the import.
     pub fn stateTyped(s: *Step, name: []const u8, type_cid: []const u8, bytes: []const u8) !Id {
         return kernel.stateTyped(s.a, name, type_cid, bytes);
     }
@@ -312,20 +343,16 @@ pub const Step = struct {
         return kernel.call(s.a, ref, name, arg);
     }
 
-    /// Hand a BEEF OBJECT to the chain (kernel-app section 6: the one chain call, as a route's
-    /// `kernel.beef` hands the object its row's BEEF type made): the chain checks it and works out
-    /// what it would record, and that rides this step's write — all of it lands with the step, or
-    /// none of it (a failed step lands nothing of it). Passed: the instance follows the transaction
-    /// (`kernel/chain/tx/<txid hex>`; `on` that name hears its statuses), and the step is handed its
-    /// txid and its status after the BEEF. Refused: the chain's word (ERR_SPENT, ERR_HELD, ERR_BEEF,
-    /// …; not a BEEF object: ERR_BEEF). Any number per step; a later BEEF may spend what an earlier
-    /// one of the step carried. Only an app holding the kernel service `chain`.
-    ///
-    /// `object`: the BEEF object as a row of the BEEF type hands it (an `sk.Value`), or the chain
-    /// package's `chain.record.Object` (made from wire bytes by `Object.fromWire`) — any value with
-    /// `encode(Allocator) ![]u8` giving its dag-cbor. It crosses as its dag-cbor.
-    pub fn submit(s: *Step, object: anytype) !Submitted {
-        return kernel.submit(s.a, try objectBytes(s.a, object));
+    /// Hand the chain a SUBMISSION (the kernel's one chain call): a BEEF object, a proof (a txid
+    /// and its BUMP's object), or a header's 80 bytes (`Submission`). The chain checks it and works
+    /// out what it would record, and that rides this step's write — all of it lands with the step,
+    /// or none of it (a failed step lands nothing of it). Passed: a BEEF's {txid}, a proof's {txid,
+    /// height}, a header's {height} (`Passed`). Refused: the chain's word (ERR_SPENT, ERR_HELD,
+    /// ERR_BEEF, ERR_PROOF, ERR_HEADER, …). Any number per step; a later BEEF may spend what an
+    /// earlier one of the step carried. Only an app holding the kernel service `chain` (the chain
+    /// app); a step's submit states no fact: what the app follows it states itself.
+    pub fn submit(s: *Step, input: Submission) !Submitted {
+        return kernel.submit(s.a, try input.encode(s.a));
     }
 };
 
@@ -398,9 +425,11 @@ pub const Check = struct {
         return kernel.call(c.a, ref, null, arg);
     }
     /// As `Step.submit`: what the chain would record rides the write of the step that admits the
-    /// request (as a route's `kernel.beef`'s does), and that step follows the transaction.
-    pub fn submit(c: *Check, object: anytype) !Submitted {
-        return kernel.submit(c.a, try objectBytes(c.a, object));
+    /// request. A BEEF's pass on a typed row: that step follows the transaction — it states
+    /// `<app>/tx/<txid hex>` (this app's), the request's body typed with the row's type; a BEEF on a
+    /// row that names no type fails the import.
+    pub fn submit(c: *Check, input: Submission) !Submitted {
+        return kernel.submit(c.a, try input.encode(c.a));
     }
 };
 
@@ -435,27 +464,69 @@ fn emptyBody(comptime B: type) B {
 }
 
 pub const Refuse = struct { status: u16, code: ?[]const u8 = null, reason: []const u8 };
-/// A BEEF the chain passed (`submit`, and a `kernel.beef` row's entry in `Request.passed`): its
-/// subject's txid (display order: its hex names `kernel/chain/tx/<txid hex>`), and that
-/// transaction's status after the BEEF — the version of the chain's `chain/tx/<txid>` and its word
-/// (pending, mined, …).
-pub const Passed = struct {
-    txid: [32]u8,
-    version: u64,
-    status: []const u8,
+/// What `submit` hands the chain, crossing as dag-cbor {beef: <object>} | {proof: {txid, bump}} |
+/// {header: bytes(80)}:
+///   beef    a BEEF object (its dag-cbor): an `sk.Value` as a row of the BEEF type hands it, or
+///           the chain package's `chain.record.Object` (`beef(a, object)` takes either: any value
+///           with `encode(Allocator) ![]u8`)
+///   proof   a transaction's txid (internal order) and its BUMP's object ({height, levels}: as a
+///           row of the BUMP type hands it)
+///   header  a header's 80 bytes
+pub const Submission = union(enum) {
+    beef: []const u8,
+    proof: struct { txid: [32]u8, bump: Value },
+    header: []const u8,
 
-    /// The pass a value is — {txid: bytes(32), version, status}, as `submit` gets it and as
-    /// kernel.beef hands it on in `Request.passed` — or null: not one.
+    /// A BEEF object's submission.
+    pub fn beefOf(a: Allocator, object: anytype) !Submission {
+        return .{ .beef = try objectBytes(a, object) };
+    }
+
+    fn encode(sub: Submission, a: Allocator) ![]u8 {
+        var m = cbor.MapBuilder.init(a);
+        switch (sub) {
+            .beef => |b| try m.put("beef", cbor.decode(a, b) catch return sk.report("submit: the BEEF object is not dag-cbor")),
+            .proof => |p| {
+                var q = cbor.MapBuilder.init(a);
+                try q.put("txid", .{ .bytes = try a.dupe(u8, &p.txid) });
+                try q.put("bump", p.bump);
+                try m.put("proof", q.value());
+            },
+            .header => |h| try m.put("header", .{ .bytes = h }),
+        }
+        return cbor.encode(a, m.value());
+    }
+};
+
+/// What the chain passed (`submit`; a check passes it on in `Request.passed` as it chooses): a
+/// BEEF's {txid} (its subject's, internal order; its display hex names `chain/tx/<txid hex>`), a
+/// proof's {txid, height} (the height of the block that proves it on our best chain), a header's
+/// {height} (our best chain's at that height).
+pub const Passed = struct {
+    txid: ?[32]u8 = null,
+    height: ?u64 = null,
+
+    /// The pass a value is — {txid?: bytes(32), height?}, at least one — or null: not one.
     pub fn of(v: ?Value) ?Passed {
         const p = v orelse return null;
         if (p != .map) return null;
-        const txid = Value.bytesOf(p.get("txid")) orelse return null;
-        if (txid.len != 32) return null;
-        return .{
-            .txid = txid[0..32].*,
-            .version = std.math.cast(u64, Value.intOf(p.get("version")) orelse return null) orelse return null,
-            .status = Value.str(p.get("status")) orelse return null,
-        };
+        var out: Passed = .{};
+        if (p.get("txid")) |t| {
+            const b = Value.bytesOf(t) orelse return null;
+            if (b.len != 32) return null;
+            out.txid = b[0..32].*;
+        }
+        if (p.get("height")) |h| out.height = std.math.cast(u64, Value.intOf(h) orelse return null) orelse return null;
+        if (out.txid == null and out.height == null) return null;
+        return out;
+    }
+
+    /// The pass as a value, {txid?, height?} (a check hands it on as it is).
+    pub fn value(p: Passed, a: Allocator) !Value {
+        var m = cbor.MapBuilder.init(a);
+        if (p.txid) |t| try m.put("txid", .{ .bytes = try a.dupe(u8, &t) });
+        if (p.height) |h| try m.put("height", cbor.int(@as(i64, @intCast(h))));
+        return m.value();
     }
 };
 /// What `submit` came to: passed, or the chain's refusal as it is.
@@ -569,8 +640,8 @@ pub const Call = struct {
         return kernel.call(c.a, ref, name, arg);
     }
     /// As `Step.submit` (from a check: as `Check.submit`): part of the caller's step or check.
-    pub fn submit(c: *Call, object: anytype) !Submitted {
-        return kernel.submit(c.a, try objectBytes(c.a, object));
+    pub fn submit(c: *Call, input: Submission) !Submitted {
+        return kernel.submit(c.a, try input.encode(c.a));
     }
 
     /// Key work (design section 6): a BRC-100 request frame (8, 11, 12, 13, 15) → the identity of
@@ -617,7 +688,8 @@ const kernel = struct {
     }
 
     fn stateId(name: []const u8, id: Id) !void {
-        if (sk.raw.stateId(name.ptr, n32(name.len), &id.bytes, n32(id.bytes.len)) < 0) return sk.failed();
+        const c = id.cid();
+        if (sk.raw.stateId(name.ptr, n32(name.len), c.ptr, n32(c.len)) < 0) return sk.failed();
     }
 
     fn stateTyped(a: Allocator, name: []const u8, type_cid: []const u8, bytes: []const u8) !Id {
@@ -661,7 +733,7 @@ const kernel = struct {
             .reason = Value.str(r.get("reason")) orelse "",
         } };
         const p = v.get("pass") orelse return sk.report("submit: the answer is neither pass nor refused");
-        return .{ .pass = Passed.of(p) orelse return sk.report("submit: the pass is not {txid: bytes(32), version, status}") };
+        return .{ .pass = Passed.of(p) orelse return sk.report("submit: the pass is not {txid?: bytes(32), height?}") };
     }
 
     fn call(a: Allocator, ref: []const u8, name: ?[]const u8, arg: anytype) !Value {
@@ -1408,36 +1480,50 @@ test "request types by hash: a typed row's object and ids — a method and a che
     try testing.expectError(error.Reported, requestAs(Value, a, bq.value()));
 }
 
-test "a kernel.beef row's request: the body is the BEEF's bytes, kernel.beef's `passed` entry the chain's pass (Passed.of); an app check's value beside it as it is" {
+test "a chain.beef row's request: the body the BEEF type's object, chain.beef's `passed` entry the chain's pass {txid} (Passed.of); an app check's value beside it as it is; the three pass shapes; the submissions' wire" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const beef = "\x01\x01\x01\x01BEEF bytes as sent";
     const txid = [_]u8{0xab} ** 32;
-    var pass = cbor.MapBuilder.init(a);
-    try pass.put("txid", .{ .bytes = &txid });
-    try pass.put("version", cbor.int(1));
-    try pass.put("status", cbor.string("pending"));
-    const arr = try withBody(a, .{ .bytes = beef });
+    const beef_pass = (Passed{ .txid = txid }).value(a) catch unreachable;
+    var obj = cbor.MapBuilder.init(a);
+    try obj.put("form", cbor.string("atomic"));
+    const arr = try withBody(a, obj.value());
     var q = cbor.MapBuilder.init(a);
     for (arr.get("request").?.map) |e| if (!eql(u8, e.key, "passed")) try q.put(e.key, e.value);
-    try q.put("passed", .{ .array = try a.dupe(Value, &.{ cbor.string("an app check's"), pass.value() }) });
+    try q.put("passed", .{ .array = try a.dupe(Value, &.{ cbor.string("an app check's"), beef_pass }) });
     var m = cbor.MapBuilder.init(a);
     try m.put("request", q.value());
-    const r = (try arrivalOf(a, m.value())).kind.request;
-    try testing.expectEqualStrings(beef, r.body);
+    const r = (try arrivalAs(Value, a, m.value())).kind.request;
+    try testing.expectEqualStrings("atomic", Value.str(r.body.get("form")).?);
     try testing.expect(Passed.of(r.passed[0]) == null);
     const p = Passed.of(r.passed[1]).?;
-    try testing.expectEqualSlices(u8, &txid, &p.txid);
-    try testing.expectEqual(@as(u64, 1), p.version);
-    try testing.expectEqualStrings("pending", p.status);
-    // Not a pass: no txid, a txid not 32 bytes, no status.
+    try testing.expectEqualSlices(u8, &txid, &p.txid.?);
+    try testing.expect(p.height == null);
+    // A proof's {txid, height}; a header's {height}.
+    var pp = cbor.MapBuilder.init(a);
+    try pp.put("txid", .{ .bytes = &txid });
+    try pp.put("height", cbor.int(170));
+    const pv = Passed.of(pp.value()).?;
+    try testing.expectEqual(@as(u64, 170), pv.height.?);
+    try testing.expectEqualSlices(u8, &txid, &pv.txid.?);
+    var hp = cbor.MapBuilder.init(a);
+    try hp.put("height", cbor.int(9));
+    try testing.expect(Passed.of(hp.value()).?.txid == null);
+    // Not a pass: nothing, an empty map, a txid not 32 bytes.
     try testing.expect(Passed.of(null) == null);
+    try testing.expect(Passed.of(.{ .map = &.{} }) == null);
     var short = cbor.MapBuilder.init(a);
     try short.put("txid", .{ .bytes = "x" });
-    try short.put("version", cbor.int(1));
-    try short.put("status", cbor.string("pending"));
     try testing.expect(Passed.of(short.value()) == null);
+    // The submissions as they cross: {beef: <object>}, {proof: {txid, bump}}, {header: bytes}.
+    const sb = try cbor.decode(a, try (try Submission.beefOf(a, obj.value())).encode(a));
+    try testing.expectEqualStrings("atomic", Value.str(sb.get("beef").?.get("form")).?);
+    const sp = try cbor.decode(a, try (Submission{ .proof = .{ .txid = txid, .bump = cbor.string("bump") } }).encode(a));
+    try testing.expectEqualSlices(u8, &txid, Value.bytesOf(sp.get("proof").?.get("txid")).?);
+    try testing.expectEqualStrings("bump", Value.str(sp.get("proof").?.get("bump")).?);
+    const sh = try cbor.decode(a, try (Submission{ .header = "h" ** 80 }).encode(a));
+    try testing.expectEqual(@as(usize, 80), Value.bytesOf(sh.get("header")).?.len);
 }
 
 test "program: a class's methods run over its fields; a wait names the method; done ends it" {
@@ -1657,7 +1743,7 @@ test "plan-ka-step-contract: a step as an app reads it — {tick, parent?, threa
     try testing.expectEqual(@as(i128, 1), Value.intOf(tq.get("limit")).?);
 }
 
-test "P6 (runtime stage B, objects): requestOf and firingOf read `id`; absent is null (a read, a check); Id.fromCid takes a dag-cbor sha2-256 CIDv1 only; a row's id by Id.fromValue" {
+test "P6 (runtime stage B, objects): requestOf and firingOf read `id`; absent is null (a read, a check); Id.fromCid takes a dag-cbor sha2-256 CIDv1 or a bitcoin-tx / bitcoin-block one; the zero hashes; a row's id by Id.fromValue" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1686,6 +1772,15 @@ test "P6 (runtime stage B, objects): requestOf and firingOf read `id`; absent is
     try g.put("name", cbor.string("app/ev"));
     try g.put("id", .{ .bytes = c });
     try testing.expectError(error.Reported, firingOf(a, g.value()));
+    // A bitcoin-tx CID (a transaction's): taken; a zero hash of each codec is one.
+    var tx_cid = [_]u8{ 0x01, 0xb1, 0x01, 0x56, 0x20 } ++ [_]u8{0x42} ** 32;
+    try testing.expectEqualSlices(u8, &tx_cid, Id.fromCid(&tx_cid).?.cid());
+    try testing.expect(!Id.fromCid(&tx_cid).?.isZero());
+    @memset(tx_cid[5..], 0);
+    try testing.expectEqualSlices(u8, &tx_cid, Id.zero(.bitcoin_tx).cid());
+    try testing.expect(Id.zero(.bitcoin_tx).isZero());
+    try testing.expectEqual(@as(usize, 36), Id.zero(.dag_cbor).cid().len);
+    try testing.expectEqualSlices(u8, c[0..4], Id.zero(.dag_cbor).cid()[0..4]);
     // Id.fromCid: a raw-codec CID, another hash, a short one — refused.
     var raw_cid: [36]u8 = undefined;
     @memcpy(&raw_cid, c);

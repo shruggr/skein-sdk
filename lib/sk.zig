@@ -2,7 +2,7 @@
 //! preview1 imports with f(…, out, cap) → n and `take` for a result that did not fit
 //! (kernel-zig/src/program.zig). A program reaches them through the context it is handed (runtime
 //! stage B, E10; thread.zig): `s.state(fact)` (→ its `sk.Id`), `s.stateId(name, id)`, `s.facts(query)`, `s.read(path)`, `s.list(dir)`,
-//! `s.write(path, bytes)`, `s.remove(path)`, `s.call("<app>.<fn>", arg)`, `c.sign(frame)`, `s.submit(object)` (a BEEF object),
+//! `s.write(path, bytes)`, `s.remove(path)`, `s.call("<app>.<fn>", arg)`, `c.sign(frame)`, `s.submit(input)` (a BEEF, a proof or a header: `sk.Submission`),
 //! `s.stateTyped(name, type, bytes)` — an error
 //! whose message `lastError()` holds. Nothing here opens a block by its hash. Below the imports: the
 //! service requests (`srv`, `subscribe`), subscriptions (`on`), the record readers.
@@ -59,6 +59,7 @@ pub const Refuse = thread.Refuse;
 pub const Verdict = thread.Verdict;
 pub const Submitted = thread.Submitted;
 pub const Passed = thread.Passed;
+pub const Submission = thread.Submission;
 pub const Read = thread.Read;
 pub const Call = thread.Call;
 pub const DirEntry = thread.DirEntry;
