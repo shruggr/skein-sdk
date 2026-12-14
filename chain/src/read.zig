@@ -1,13 +1,15 @@
 //! Reading the chain (plan-chain-module.md 5.2.0): the one read interface (`Reader`) the module and
-//! instances read the chain area through, and the reading rules every reader shares — where a
-//! transaction is proven on our best chain, its status, its spenders, its proof and the BUMPs
-//! rebuilt from the tree's nodes, a held transaction's BEEF.
+//! instances read the chain area through, and the reading rules every reader shares — whether a
+//! transaction is held (its block), where it is proven on our best chain (its proof fact and BUMP
+//! record), the proven spender of an output, its proof and the BUMPs rebuilt from the tree's nodes, a
+//! held transaction's BEEF.
 //!
 //! The reads: `header(h)` (our best chain's header at h, from the host's memory, with the version and
-//! record CID of its fact), `tip()`, `latest(name)` (a fact's latest version), `under(prefix)` (every
-//! fact's latest version under a prefix, in name order), `get(cid)` (a chain-area block), and
-//! `validated(txid)` (whether the host's set of txids whose scripts this host's module passed holds
-//! it: only ever a reason to skip running scripts again, never a fact).
+//! value CID of its fact), `heightOf(hash)` (the height of a header our best chain has, from memory),
+//! `tip()`, `latest(name)` (a fact's latest version), `under(prefix)` (every fact's latest version
+//! under a prefix, in name order), `get(cid)` (a chain-area block), and `validated(txid)` (whether
+//! the host's set of txids whose scripts this host's module passed holds it: only ever a reason to
+//! skip running scripts again, never a fact).
 const std = @import("std");
 const bsvz = @import("bsvz");
 const cbor = @import("cbor.zig");
@@ -17,20 +19,21 @@ const merkle = @import("merkle.zig");
 const store = @import("store.zig");
 const beef_mod = @import("beef.zig");
 const chain = @import("chain.zig");
+const record = @import("record.zig");
 
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
 pub const MerklePath = merkle.MerklePath;
 const PathElement = std.meta.Elem(std.meta.Elem(@FieldType(MerklePath, "path")));
 
-/// One version of a fact: its name, version (from 1), record CID and record.
-pub const Fact = struct { name: []const u8, version: u64, cid: []const u8, record: Value };
+/// One version of a fact: its name, version (from 1) and value (a CID: facts.zig).
+pub const Fact = struct { name: []const u8, version: u64, cid: []const u8 };
 
 /// Our best chain's header at a height, as memory holds it.
 pub const Header = struct { hash: [32]u8, root: [32]u8, time: u32, bits: u32 };
 
-/// The answer to `header(h)`: the header fact's version and record CID, and the header itself (null:
-/// a "no header" fact `{height}`).
+/// The answer to `header(h)`: the `chain/header/height/<h>` fact's version and value, and the header
+/// itself (null: the zero hash, no header there now).
 pub const HeaderAt = struct { version: u64, cid: []const u8, header: ?Header };
 
 /// The answer to `tip()`: the best chain's tip, and the tip fact's version and record CID.
@@ -53,6 +56,7 @@ pub const Reader = struct {
 
     pub const VTable = struct {
         header: *const fn (ptr: *anyopaque, a: Allocator, height: u32) anyerror!?HeaderAt,
+        height: *const fn (ptr: *anyopaque, a: Allocator, hash: [32]u8) anyerror!?u32,
         tip: *const fn (ptr: *anyopaque, a: Allocator) anyerror!?Tip,
         latest: *const fn (ptr: *anyopaque, a: Allocator, name: []const u8) anyerror!?Fact,
         under: *const fn (ptr: *anyopaque, a: Allocator, prefix: []const u8) anyerror![]const Fact,
@@ -62,6 +66,9 @@ pub const Reader = struct {
 
     pub fn header(r: Reader, a: Allocator, height: u32) !?HeaderAt {
         return r.vt.header(r.ptr, a, height);
+    }
+    pub fn heightOf(r: Reader, a: Allocator, hash: [32]u8) !?u32 {
+        return r.vt.height(r.ptr, a, hash);
     }
     pub fn tip(r: Reader, a: Allocator) !?Tip {
         return r.vt.tip(r.ptr, a);
@@ -102,84 +109,45 @@ pub fn network(r: Reader, a: Allocator) !?chain.Network {
     return chain.Network.ofGenesis(x.hash) orelse error.UnknownNetwork;
 }
 
-/// Where a transaction is proven on our best chain: of the roots it is proven under, the one our
-/// header at its claimed height has.
-pub const Proven = struct { height: u32, root: [32]u8 };
-
-pub fn provenAt(r: Reader, a: Allocator, txid: [32]u8) !?Proven {
-    for (try r.under(a, try facts.provenPrefix(a, txid))) |f| {
-        const root = facts.tailHash(f.name) orelse return error.BadRecord;
-        const h = std.math.cast(u32, f.record.getUint("height") orelse return error.BadRecord) orelse return error.BadRecord;
-        const ours = (try rootAt(r, a, h)) orelse continue;
-        if (std.mem.eql(u8, &ours, &root)) return .{ .height = h, .root = root };
-    }
-    return null;
+/// Whether a transaction is held: its block is.
+pub fn held(r: Reader, a: Allocator, txid: [32]u8) !bool {
+    return (try txBytes(r, a, txid)) != null;
 }
 
-/// A held transaction's status: proven (on our best chain: a proof overrides every word), else dead
-/// (its latest status `rejected` or `lost`), else unproven (pending).
-pub const Status = enum { unknown, unproven, proven, dead };
-
-/// Whether a status word is a dead one (`rejected`, `lost`).
-pub fn isDead(word: []const u8) bool {
-    return std.mem.eql(u8, word, "rejected") or std.mem.eql(u8, word, "lost");
-}
-
-/// A transaction's status fact (its latest version), or null: not held.
-pub fn txFact(r: Reader, a: Allocator, txid: [32]u8) !?Fact {
-    return r.latest(a, try facts.txName(a, txid));
-}
-
-pub fn status(r: Reader, a: Allocator, txid: [32]u8) !Status {
-    const f = (try txFact(r, a, txid)) orelse return .unknown;
-    if ((try provenAt(r, a, txid)) != null) return .proven;
-    return if (isDead(f.record.getText("status") orelse "")) .dead else .unproven;
-}
-
-/// Held and not dead.
-pub fn heldLive(r: Reader, a: Allocator, txid: [32]u8) !bool {
-    const s = try status(r, a, txid);
-    return s == .unproven or s == .proven;
-}
-
-/// A held transaction's bytes, or null: not held, or its block absent.
+/// A held transaction's bytes, or null: not held.
 pub fn txBytes(r: Reader, a: Allocator, txid: [32]u8) !?[]const u8 {
     return r.get(a, &store.hashCid(.tx, txid));
 }
 
-fn spendersUnder(r: Reader, a: Allocator, prefix: []const u8) ![][32]u8 {
-    var out: std.ArrayList([32]u8) = .empty;
-    for (try r.under(a, prefix)) |f| {
-        const s = facts.tailHash(f.name) orelse return error.BadRecord;
-        for (out.items) |x| {
-            if (std.mem.eql(u8, &x, &s)) break;
-        } else try out.append(a, s);
-    }
-    std.mem.sort([32]u8, out.items, {}, lessHash);
-    return out.items;
+/// The BUMP record a proof fact names (its value), or null: the zero hash.
+pub fn bumpRecordOf(r: Reader, a: Allocator, f: Fact) !?Value {
+    if (facts.isZero(f.cid)) return null;
+    return try cbor.decode(a, (try r.get(a, f.cid)) orelse return error.BadRecord);
 }
 
-fn lessHash(_: void, x: [32]u8, y: [32]u8) bool {
-    return std.mem.order(u8, &x, &y) == .lt;
+/// Where a transaction is proven on our best chain: its BUMP record's height and root, the record's
+/// CID and the record.
+pub const Proven = struct { height: u32, root: [32]u8, cid: []const u8, record: Value };
+
+/// The proof `chain/proof/tx/<txid>` names while its root is our best chain's header's at its height;
+/// else null.
+pub fn provenAt(r: Reader, a: Allocator, txid: [32]u8) !?Proven {
+    const f = (try r.latest(a, try facts.proofTxName(a, txid))) orelse return null;
+    const rec = (try bumpRecordOf(r, a, f)) orelse return null;
+    const h = std.math.cast(u32, rec.getUint("height") orelse return error.BadRecord) orelse return error.BadRecord;
+    const root = store.bitcoinHash(rec.getCid("root") orelse return error.BadRecord) orelse return error.BadRecord;
+    const ours = (try rootAt(r, a, h)) orelse return null;
+    if (!std.mem.eql(u8, &ours, &root)) return null;
+    return .{ .height = h, .root = root, .cid = f.cid, .record = rec };
 }
 
-/// The held transactions spending `txid:vout` (its spend facts), in txid byte order.
-pub fn spenders(r: Reader, a: Allocator, txid: [32]u8, vout: u32) ![][32]u8 {
-    return spendersUnder(r, a, try facts.spendOutputPrefix(a, txid, vout));
-}
-
-/// The held transactions spending any output of `txid`, each once, in txid byte order.
-pub fn spendersOfTx(r: Reader, a: Allocator, txid: [32]u8) ![][32]u8 {
-    return spendersUnder(r, a, try facts.spendTxPrefix(a, txid));
-}
-
-/// The transaction the latest output fact names while it is spent by a transaction not dead; null when
-/// unspent or rolled back.
-pub fn liveSpender(r: Reader, a: Allocator, txid: [32]u8, vout: u32) !?[32]u8 {
-    const f = (try r.latest(a, try facts.outputName(a, txid, vout))) orelse return null;
-    if (!std.mem.eql(u8, f.record.getText("state") orelse "", "spent")) return null;
-    const by = facts.txOfLink(f.record.get("spentBy")) orelse return error.BadRecord;
-    if ((try status(r, a, by)) == .dead) return null;
+/// The transaction `chain/spend/<txid>.<vout>` names while that spender is proven on our best chain;
+/// else null (no fact, the zero hash, or its proof no longer our best chain's).
+pub fn provenSpender(r: Reader, a: Allocator, txid: [32]u8, vout: u32) !?[32]u8 {
+    const f = (try r.latest(a, try facts.spendName(a, txid, vout))) orelse return null;
+    if (facts.isZero(f.cid)) return null;
+    const by = store.bitcoinHash(f.cid) orelse return error.BadRecord;
+    if ((try provenAt(r, a, by)) == null) return null;
     return by;
 }
 
@@ -191,11 +159,8 @@ pub fn proofOf(r: Reader, a: Allocator, txid: [32]u8) !?ProofAt {
     const p = (try provenAt(r, a, txid)) orelse return null;
     const h = (try r.header(a, p.height)) orelse return null;
     const x = h.header orelse return null;
-    const leaf = (try r.latest(a, try facts.proofName(a, p.root, txid))) orelse return error.BadRecord;
-    const depth = leaf.record.getUint("depth") orelse return error.BadRecord;
-    const offset = leaf.record.getUint("offset") orelse return error.BadRecord;
-    if (depth > 64) return error.BadRecord;
-    return .{ .height = p.height, .hash = x.hash, .root = p.root, .pos = .{ .depth = @intCast(depth), .offset = offset } };
+    const pos = merkle.positionIn(try record.bumpOf(a, p.record), txid) orelse return error.BadRecord;
+    return .{ .height = p.height, .hash = x.hash, .root = p.root, .pos = pos };
 }
 
 /// The BUMP for a transaction proven on our best chain, rebuilt from the tree's nodes; null when it is
@@ -210,7 +175,7 @@ pub fn pathOf(r: Reader, a: Allocator, txid: [32]u8) !?MerklePath {
 /// BUMPs one per block, selected from the tree's nodes), parents first, then the transaction. Null:
 /// not held.
 pub fn beefOf(r: Reader, a: Allocator, txid: [32]u8) !?[]const u8 {
-    if ((try txFact(r, a, txid)) == null) return null;
+    if (!try held(r, a, txid)) return null;
     var acc = BeefAcc{ .r = r, .a = a };
     try acc.visit(txid);
     const paths = try a.alloc(MerklePath, acc.blocks.items.len);

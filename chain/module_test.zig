@@ -1,7 +1,8 @@
 //! The chain module's tests (plan-chain-module.md 5.6), over the test host (test_host.zig): the
 //! transaction check `pointerOf` (the door's six tests, on the inline BUMP), the headers method (block
-//! 0, attach by height, heavier wins, "no header" above a shorter branch, the pow limit, the DAA), the
-//! old engine's edge cases rebuilt (b73f01e^:chain/test.zig), and one test per guarantee (G1-G10).
+//! 0, attach by height, heavier wins, the zero hash above a shorter branch, the pow limit, the DAA),
+//! proofs recorded under their roots and proven on our best chain, stated stale at a reorg, the
+//! proven spend, and the reads the host's messages take.
 const std = @import("std");
 const bsvz = @import("bsvz");
 const lib = @import("src/lib.zig");
@@ -246,27 +247,6 @@ const World = struct {
             return error.TestUnexpectedResult;
         }
     }
-    fn word(w: *World, t: Tx) !?[]const u8 {
-        return w.h.word(w.a, t.txid);
-    }
-    fn expectWord(w: *World, want: ?[]const u8, t: Tx) !void {
-        const got = try w.word(t);
-        if (want == null) return std.testing.expect(got == null);
-        try std.testing.expectEqualStrings(want.?, got orelse "(not held)");
-    }
-    fn status(w: *World, t: Tx) !read.Status {
-        return w.h.status(w.a, t.txid);
-    }
-    fn fact(w: *World, t: Tx) !Value {
-        return (try w.h.latest(w.a, try facts.txName(w.a, t.txid))).?.record;
-    }
-    /// The versions of the transaction's status fact saying pending: each is what asks the
-    /// broadcaster for it (it reads the status fact; a part lists no hand-off).
-    fn handed(w: *World, t: Tx) !usize {
-        var n: usize = 0;
-        for (try w.h.said(w.a, t.txid)) |s| n += @intFromBool(std.mem.eql(u8, s, "pending"));
-        return n;
-    }
 };
 
 // ---------------------------------------------------------------- the transaction check `pointerOf` (the door's tests)
@@ -299,41 +279,32 @@ fn tipAt(a: Allocator, h: *Host, top: u32) !void {
         try putHeaderFact(a, h, at, raw);
     }
     const t = (try h.reader().header(a, top)).?.header.?;
-    try putFact(a, h, facts.tip_name, &.{
-        .{ .key = "height", .value = .{ .uint = top } },
-        .{ .key = "hash", .value = .{ .text = try a.dupe(u8, &hdr.toHex(t.hash)) } },
-    });
+    const bytes = try cbor.encode(a, try facts.tipRecord(a, top, t.hash));
+    const cid = try a.dupe(u8, &cbor.cidOf(bytes));
+    try h.commit(.{ .blocks = &.{.{ .cid = cid, .bytes = bytes }} });
+    try putFact(h, facts.tip_name, cid);
 }
 
-fn putFact(a: Allocator, h: *Host, name: []const u8, fields: []const cbor.Entry) !void {
-    const rec = try facts.record(a, try a.dupe(u8, name), try a.dupe(cbor.Entry, fields));
-    const bytes = try cbor.encode(a, rec);
-    const cid = try a.dupe(u8, &cbor.cidOf(bytes));
+/// A fact's next version naming `cid`, straight into the host.
+fn putFact(h: *Host, name: []const u8, cid: []const u8) !void {
     const base: u64 = if (h.versions.get(name)) |vs| vs.items.len else 0;
     const was: ?[]const u8 = if (base > 0) h.versions.get(name).?.items[base - 1] else null;
-    try h.commit(.{ .writes = &.{.{ .name = name, .base = base, .was = was, .cid = cid }}, .blocks = &.{.{ .cid = cid, .bytes = bytes }} });
+    try h.commit(.{ .writes = &.{.{ .name = name, .base = base, .was = was, .cid = cid }} });
 }
 
+/// A header our best chain has at `height`: its block, its hash and height facts.
 fn putHeaderFact(a: Allocator, h: *Host, height: u32, raw: []const u8) !void {
     const hash = hdr.hash(raw[0..80]);
     const hc = try a.dupe(u8, &store.hashCid(.block, hash));
     try h.commit(.{ .blocks = &.{.{ .cid = hc, .bytes = raw }} });
-    try putFact(a, h, try facts.headerName(a, height), &.{
-        .{ .key = "height", .value = .{ .uint = height } },
-        .{ .key = "hash", .value = .{ .text = try a.dupe(u8, &hdr.toHex(hash)) } },
-        .{ .key = "header", .value = .{ .cid = hc } },
-        .{ .key = "root", .value = .{ .cid = try a.dupe(u8, &lib.merkle.nodeCid(raw[36..68].*)) } },
-    });
+    try putFact(h, try facts.headerHashName(a, hash), hc);
+    try putFact(h, try facts.headerHeightName(a, height), hc);
 }
 
-/// A held transaction (its block and a status fact), straight into the host.
-fn putHeld(a: Allocator, h: *Host, raw: []const u8, word: []const u8) !void {
+/// A held transaction (its block), straight into the host.
+fn putHeld(a: Allocator, h: *Host, raw: []const u8) !void {
     const txid = beef.txidOf(raw);
     try h.commit(.{ .blocks = &.{.{ .cid = try a.dupe(u8, &store.hashCid(.tx, txid)), .bytes = raw }} });
-    if (std.mem.eql(u8, word, "rejected")) {
-        const st = try test_host.statement(a, txid, "test");
-        try putFact(a, h, try facts.txName(a, txid), &.{ .{ .key = "status", .value = .{ .text = word } }, .{ .key = "reason", .value = .{ .text = "test" } }, .{ .key = "statement", .value = .{ .cid = st.cid } } });
-    } else try putFact(a, h, try facts.txName(a, txid), &.{.{ .key = "status", .value = .{ .text = word } }});
 }
 
 /// The host's blocks and a pass's, as one getter (the instance's store after its commit).
@@ -579,9 +550,14 @@ test "pointerOf: the BEEF proven, always (#121) — an unproven child of a prove
     var parent_proof = false;
     var child_proof = false;
     for (part.writes) |wr| {
-        if (std.mem.eql(u8, wr.name, try facts.proofName(a, root, ptxid))) parent_proof = true;
-        if (std.mem.eql(u8, wr.name, try facts.proofName(a, root, beef.txidOf(child)))) child_proof = true;
+        if (std.mem.eql(u8, wr.name, try facts.proofTxName(a, ptxid))) parent_proof = true;
+        if (std.mem.eql(u8, wr.name, try facts.proofTxName(a, beef.txidOf(child)))) child_proof = true;
     }
+    try std.testing.expect(parent_proof);
+    parent_proof = false;
+    for (part.writes) |wr| if (std.mem.eql(u8, wr.name, try facts.proofRootName(a, root, ptxid))) {
+        parent_proof = true;
+    };
     try std.testing.expect(parent_proof and !child_proof);
     try std.testing.expect((try both.getter().get(a, &store.hashCid(.tx, beef.txidOf(child)))) != null);
     try std.testing.expectEqualSlices(u8, v1, (try lib.record.restore(a, both.getter(), pass.envelope, &.{pass.pointer})).bytes);
@@ -600,22 +576,20 @@ test "pointerOf: the BEEF proven, always (#121) — an unproven child of a prove
     try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 1, 0, 0xbe, 0xef, 1 }, bump, &.{2}, parent, &.{ 1, 0 }, fails, &.{0} }))), "ScriptFailed");
 }
 
-test "pointerOf: a BEEF may name a transaction held here by txid alone (2026-11-07) — held passes; unknown or dead is refused" {
+test "pointerOf: a BEEF may name a transaction held here by txid alone (2026-11-07) — held passes; unknown is refused" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var h = Host.init(a);
     const mined = try txOf(a, [_]u8{0x31} ** 32, 0, &.{&.{0x51}});
     const pending = try txOf(a, beef.txidOf(mined), 0, &.{&.{0x51}});
-    const dropped = try txOf(a, [_]u8{0x32} ** 32, 0, &.{&.{0x51}});
     const stranger = try txOf(a, [_]u8{0x33} ** 32, 0, &.{&.{0x51}});
     const header = try a.alloc(u8, 80);
     @memset(header, 0);
     header[0] = 1;
     try mainState(a, &h, 200, header);
-    try putHeld(a, &h, mined, "pending");
-    try putHeld(a, &h, pending, "pending");
-    try putHeld(a, &h, dropped, "rejected");
+    try putHeld(a, &h, mined);
+    try putHeld(a, &h, pending);
 
     const v2With = struct {
         fn f(al: Allocator, parent: []const u8, child: []const u8) ![]u8 {
@@ -651,10 +625,9 @@ test "pointerOf: a BEEF may name a transaction held here by txid alone (2026-11-
     const c3id = beef.txidOf(c3);
     _ = try passes(a, &h, try std.mem.concat(a, u8, &.{ &.{ 1, 1, 1, 1 }, &c3id, &.{ 1, 0, 0xbe, 0xef, 0, 1 }, c3, &.{0} }));
 
-    // A txid-only entry for a transaction not held: UnknownTxidOnly; for a held, dead one too.
+    // A txid-only entry for a transaction not held: UnknownTxidOnly.
     const c4 = try txOf(a, beef.txidOf(stranger), 0, &.{&.{ 0x51, 0x54 }});
     try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), try v2With(a, stranger, c4))), "UnknownTxidOnly");
-    try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), try v2With(a, dropped, try txOf(a, beef.txidOf(dropped), 0, &.{&.{ 0x51, 0x55 }})))), "UnknownTxidOnly");
     // A txid-only entry nothing spends, for a stranger, beside a child of a held one: UnknownTxidOnly.
     try expectRefused(refusalOf(try test_host.checkBytes(a, h.reader(), try std.mem.concat(a, u8, &.{ &.{ 2, 0, 0xbe, 0xef, 0, 2, 2 }, &beef.txidOf(stranger), &.{0}, c3 }))), "UnknownTxidOnly");
     // A raw child of a stranger with no parent: MissingInput, a 409 (not held here).
@@ -863,13 +836,19 @@ test "headers: block 0 from the network named; extend, attach by height, known s
     var empty = Host.init(a);
     try std.testing.expectEqualStrings("ERR_NO_CHAIN", (try module.headers(a, empty.reader(), .{ .raws = &.{} })).err.code);
 
-    // Three on the tip in one call; the follow-on owes their roots.
+    // Three on the tip in one call: each header's block named by its hash, root and height.
     const r3 = try run(&w, 3);
     const out = (try w.h.take(a, 0, r3)).ok;
     try std.testing.expectEqual(@as(u32, 3), out.result.added);
     try std.testing.expectEqual(@as(u32, 3), out.result.tip);
-    try std.testing.expectEqual(@as(usize, 3), out.owed.taken.len);
     try std.testing.expectEqual(@as(usize, 3), out.headers.len);
+    for (r3, 1..) |raw, ht| {
+        const hc = store.hashCid(.block, hdr.hash(raw[0..80]));
+        try std.testing.expectEqualSlices(u8, &hc, (try w.h.latest(a, try facts.headerHashName(a, hdr.hash(raw[0..80])))).?.cid);
+        try std.testing.expectEqualSlices(u8, &hc, (try w.h.latest(a, try facts.headerRootName(a, raw[36..68].*))).?.cid);
+        try std.testing.expectEqualSlices(u8, &hc, (try w.h.latest(a, try facts.headerHeightName(a, @intCast(ht)))).?.cid);
+        try std.testing.expectEqualSlices(u8, raw, w.h.blocks.get(&hc).?);
+    }
     // The same again by height: known, nothing written.
     const k = (try w.h.take(a, 1, r3)).ok;
     try std.testing.expectEqual(@as(u32, 3), k.result.known);
@@ -896,13 +875,12 @@ test "headers: block 0 from the network named; extend, attach by height, known s
     const eq = (try w.h.take(a, 3, try run(&w, 2))).ok;
     try std.testing.expectEqual(@as(u32, 2), eq.result.ignored);
     try std.testing.expectEqual(@as(u32, 4), (try w.h.reader().tip(a)).?.height);
-    // Heavier: replaces 3 and 4, owes their roots.
+    // Heavier: replaces 3 and 4.
     w.hs.fork(2);
     const hv = (try w.h.take(a, 3, try run(&w, 3))).ok;
     try std.testing.expectEqual(@as(u32, 2), hv.result.replaced);
     try std.testing.expectEqual(@as(u32, 5), hv.result.tip);
-    try std.testing.expectEqual(@as(usize, 2), hv.owed.replaced.len);
-    try std.testing.expectEqual(@as(u32, 3), hv.owed.replaced[0].height);
+    try std.testing.expectEqual(@as(usize, 2), w.h.history(try facts.headerHeightName(a, 3)).len);
     // A shorter branch, heavier (one header at a harder target): no header above its tip.
     w.hs.fork(3);
     const hard = try a.dupe(u8, try w.hs.nextBits(@splat(0x13), 0x2000ffff));
@@ -910,7 +888,9 @@ test "headers: block 0 from the network named; extend, attach by height, known s
     try std.testing.expectEqual(@as(u32, 4), sh.result.tip);
     try std.testing.expectEqual(@as(u32, 2), sh.result.replaced);
     try std.testing.expect((try w.h.reader().header(a, 5)).?.header == null);
-    try std.testing.expectEqual(@as(usize, 2), (try w.h.history(a, try facts.headerName(a, 5))).len);
+    const h5 = w.h.history(try facts.headerHeightName(a, 5));
+    try std.testing.expectEqual(@as(usize, 2), h5.len);
+    try std.testing.expectEqualSlices(u8, facts.zero(.block), h5[1]);
     try std.testing.expectEqual(@as(u32, 4), (try w.h.reader().tip(a)).?.height);
     try expectNoRaw(&w.h);
 }
@@ -944,7 +924,7 @@ test "headers: the DAA enforced from a height (a test rule over regtest) — a w
     try std.testing.expectEqual(@as(u32, 171), br.result.tip);
 }
 
-test "a BEEF recorded: its proven parent mined, the child pending and handed on once, spends and outputs; again: nothing new; a proof before its header recorded under its root, mined by the header's follow-on; G10" {
+test "a BEEF recorded: its proven parent proven (its BUMP record named by chain/proof/tx and chain/proof/root; the spend it proves), the child held with no fact; again: nothing new; a proof before its header recorded under its root only, proven when its header is taken; G10" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -957,41 +937,55 @@ test "a BEEF recorded: its proven parent mined, the child pending and handed on 
     try expectSamePart(try recordOf(&w, p), try recordOf(&w, p));
     try expectNoRaw(&w.h);
     try w.submit(bytes);
-    try w.expectWord("mined", m.tx);
-    try w.expectWord("pending", c);
-    try std.testing.expectEqual(@as(usize, 1), try w.handed(c));
-    try std.testing.expectEqual(@as(usize, 0), try w.handed(m.tx));
-    const mf = try w.fact(m.tx);
-    try std.testing.expectEqual(@as(u64, m.height), mf.getUint("height").?);
-    try std.testing.expectEqualSlices(u8, (try w.h.reader().header(a, m.height)).?.cid, mf.getCid("header").?);
-    try std.testing.expect(w.h.blocks.contains(mf.getCid("proof").?));
-    try std.testing.expect((try w.h.latest(a, try facts.spendName(a, m.tx.txid, 0, c.txid))) != null);
-    const o = (try w.h.latest(a, try facts.outputName(a, m.tx.txid, 0))).?.record;
-    try std.testing.expectEqualStrings("spent", o.getText("state").?);
-    try std.testing.expectEqualSlices(u8, &c.txid, &facts.txOfLink(o.get("spentBy")).?);
+    try std.testing.expect(try w.h.proven(a, m.tx.txid));
+    try std.testing.expect(!try w.h.proven(a, c.txid));
+    try std.testing.expect(w.h.blocks.contains(&store.hashCid(.tx, c.txid)));
+    try std.testing.expect((try w.h.latest(a, try facts.proofTxName(a, c.txid))) == null);
+    // The BUMP record: its height and root; named under the root too.
+    const rc = (try w.h.proofRecord(a, m.tx.txid)).?;
+    const rec = try cbor.decode(a, w.h.blocks.get(rc).?);
+    try std.testing.expectEqual(@as(u64, m.height), rec.getUint("height").?);
+    const mroot = (try w.h.reader().header(a, m.height)).?.header.?.root;
+    try std.testing.expectEqualSlices(u8, &lib.merkle.nodeCid(mroot), rec.getCid("root").?);
+    try std.testing.expectEqualSlices(u8, rc, (try w.h.latest(a, try facts.proofRootName(a, mroot, m.tx.txid))).?.cid);
+    // The proven parent's input is spent by it (a fund's input from nowhere, but named so).
+    try std.testing.expectEqualSlices(u8, &m.tx.txid, &(try w.h.spentBy(a, @splat(1), 0)).?);
+    // The child is unproven: no spend fact for the output it spends.
+    try std.testing.expect((try w.h.spentBy(a, m.tx.txid, 0)) == null);
     // The same BEEF again: nothing new written.
+    const commits = w.h.commits;
     try w.submit(bytes);
-    try std.testing.expectEqual(@as(usize, 1), (try w.h.history(a, try facts.txName(a, c.txid))).len);
-    try std.testing.expectEqual(@as(usize, 1), try w.handed(c));
+    try std.testing.expectEqual(commits + 1, w.h.commits);
+    try std.testing.expectEqual(@as(usize, 1), w.h.history(try facts.proofTxName(a, m.tx.txid)).len);
 
-    // Its proof before its header: recorded under its root; still pending.
+    // Its proof before its header: recorded under its root; not proven, no proof/tx.
     const leaves = [_][32]u8{ filler(0x21), c.txid, filler(0x22) };
     const root = try rootOf(a, &leaves);
     try std.testing.expect((try w.h.proof(a, c.txid, try pathOf(a, w.nextHeight(), &leaves, 1))) == .ok);
-    try w.expectWord("pending", c);
-    const pf = (try w.h.latest(a, try facts.proofName(a, root, c.txid))).?.record;
-    try std.testing.expectEqual(@as(u64, 1), pf.getUint("offset").?);
-    try std.testing.expectEqual(@as(u64, 2), pf.getUint("depth").?);
-    // Its header: the follow-on mines it.
+    try std.testing.expect(!try w.h.proven(a, c.txid));
+    try std.testing.expect((try w.h.latest(a, try facts.proofTxName(a, c.txid))) == null);
+    const pr = (try w.h.latest(a, try facts.proofRootName(a, root, c.txid))).?;
+    const prec = try cbor.decode(a, w.h.blocks.get(pr.cid).?);
+    try std.testing.expectEqual(@as(usize, 2), prec.getArray("levels").?.len);
+    // Its header: the header write proves it (proof/tx, the spend of its input).
     const h = try w.block(&leaves);
-    try w.expectWord("mined", c);
-    try std.testing.expectEqual(@as(u64, h), (try w.fact(c)).getUint("height").?);
+    try std.testing.expect(try w.h.proven(a, c.txid));
+    try std.testing.expectEqualSlices(u8, pr.cid, (try w.h.proofRecord(a, c.txid)).?);
+    try std.testing.expectEqualSlices(u8, &c.txid, &(try w.h.spentBy(a, m.tx.txid, 0)).?);
+    try std.testing.expectEqual(@as(u32, h), (try read.provenAt(w.h.reader(), a, c.txid)).?.height);
     // Its BEEF out: Atomic, the transaction with its BUMP; it passes the check here.
     const out = (try read.beefOf(w.h.reader(), a, c.txid)).?;
     const b = try beef.parse(a, out);
     try std.testing.expectEqual(@as(usize, 1), b.bumps.len);
     try std.testing.expectEqual(@as(usize, 1), b.entries.len);
     _ = try passOf(try w.h.check(a, out));
+    // The reads the host's messages take: its BUMP's bytes; the spend's BEEF (the spender proven).
+    const bb = (try module.bump(a, w.h.reader(), c.txid)).?;
+    const mp = try MerklePath.parse(a, bb);
+    try std.testing.expect(lib.merkle.positionIn(mp, c.txid) != null);
+    try std.testing.expectEqualSlices(u8, out, (try module.spendBeef(a, w.h.reader(), m.tx.txid, 0)).?);
+    try std.testing.expect((try module.spendBeef(a, w.h.reader(), m.tx.txid, 1)) == null);
+    try std.testing.expect((try module.bump(a, w.h.reader(), filler(0x21))) == null);
     try expectNoRaw(&w.h);
 }
 
@@ -1006,9 +1000,9 @@ test "beefOf: one BUMP per block — a child of two transactions of one block, e
     const h = try w.block(&leaves);
     const c = try mk(a, &.{ .{ .txid = f1.txid, .vout = 0 }, .{ .txid = f2.txid, .vout = 0 } }, &.{5_000}, 0x31);
     try w.submit(try beefV2(a, c.txid, &.{ try pathOf(a, h, &leaves, 0), try pathOf(a, h, &leaves, 2) }, &.{ .{ .tx = f1, .bump = 0 }, .{ .tx = f2, .bump = 1 }, .{ .tx = c } }));
-    try w.expectWord("mined", f1);
-    try w.expectWord("mined", f2);
-    try w.expectWord("pending", c);
+    try std.testing.expect(try w.h.proven(a, f1.txid));
+    try std.testing.expect(try w.h.proven(a, f2.txid));
+    try std.testing.expect(!try w.h.proven(a, c.txid));
     const out = (try read.beefOf(w.h.reader(), a, c.txid)).?;
     const b = try beef.parse(a, out);
     try std.testing.expectEqual(@as(usize, 1), b.bumps.len);
@@ -1020,14 +1014,14 @@ test "beefOf: one BUMP per block — a child of two transactions of one block, e
     const d = try spend(a, c, &.{0}, 0x32);
     const v2 = try beefV2(a, null, &.{}, &.{.{ .tx = d }});
     try w.submit(try std.mem.concat(a, u8, &.{ &.{ 0x57, 0x09, 0xbe, 0xef }, &d.txid, v2 }));
-    try w.expectWord("pending", d);
+    try std.testing.expect(w.h.blocks.contains(&store.hashCid(.tx, d.txid)));
     // Out of order: the child before its parent, the parent proven by its BUMP after it.
     const g = try spend(a, f2, &.{1}, 0x33);
     const ooo = try beefV2(a, g.txid, &.{try pathOf(a, h, &leaves, 2)}, &.{ .{ .tx = g }, .{ .tx = f2, .bump = 0 } });
     const po = try passOf(try w.h.check(a, ooo));
     try std.testing.expectEqualSlices(u8, &g.txid, &po.txid);
     try w.submit(ooo);
-    try w.expectWord("pending", g);
+    try std.testing.expect(w.h.blocks.contains(&store.hashCid(.tx, g.txid)));
     // Held ancestors are not run again: only the new child's scripts were.
     const e = try spend(a, d, &.{0}, 0x34);
     const pe = try passOf(try w.h.check(a, try beefV2(a, e.txid, &.{try pathOf(a, h, &leaves, 0)}, &.{ .{ .tx = f1, .bump = 0 }, .{ .tx = c }, .{ .tx = d }, .{ .tx = e } })));
@@ -1036,7 +1030,7 @@ test "beefOf: one BUMP per block — a child of two transactions of one block, e
     try expectNoRaw(&w.h);
 }
 
-test "G4: two spends of one output race — the first lands, the second's part is refused and its rerun says ERR_SPENT (its spend fact never written); one transaction from two instances lands as one record; ERR_CONFLICT inside one BEEF" {
+test "G4: two unproven spends of one output both land (no refusal for an unproven rival); one transaction from two instances lands as one; a spend of an output whose spender is proven refused ERR_SPENT; ERR_CONFLICT inside one BEEF" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1049,22 +1043,30 @@ test "G4: two spends of one output race — the first lands, the second's part i
     const rx = try recordOf(&w, try passOf(try w.h.check(a, bx)));
     const ry = try recordOf(&w, try passOf(try w.h.check(a, by)));
     try w.h.commit(rx);
-    try std.testing.expectError(error.Refused, w.h.commit(ry));
-    const again = (try w.h.submit(a, by)).?;
-    try std.testing.expectEqualStrings("ERR_SPENT", again.code);
-    try std.testing.expect(contains(again.reason, &hdr.toHex(x.txid)));
-    try std.testing.expect((try w.h.latest(a, try facts.spendName(a, m.tx.txid, 0, y.txid))) == null);
-    try w.expectWord(null, y);
+    try w.h.commit(ry);
+    try std.testing.expect(w.h.blocks.contains(&store.hashCid(.tx, x.txid)));
+    try std.testing.expect(w.h.blocks.contains(&store.hashCid(.tx, y.txid)));
+    try std.testing.expect((try w.h.spentBy(a, m.tx.txid, 0)) == null);
 
-    // One transaction from two instances, both parts from one snapshot: both land, one record.
+    // One transaction from two instances, both parts from one snapshot: both land, one block.
     const z = try spend(a, x, &.{0}, 0x53);
     const bz = try beefV2(a, z.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = x }, .{ .tx = z } });
     const z1 = try recordOf(&w, try passOf(try w.h.check(a, bz)));
     const z2 = try recordOf(&w, try passOf(try w.h.check(a, bz)));
     try w.h.commit(z1);
     try w.h.commit(z2);
-    try std.testing.expectEqual(@as(usize, 1), (try w.h.history(a, try facts.txName(a, z.txid))).len);
-    try std.testing.expectEqual(@as(usize, 1), (try w.h.history(a, try facts.outputName(a, x.txid, 0))).len);
+    try std.testing.expect(w.h.blocks.contains(&store.hashCid(.tx, z.txid)));
+
+    // x proven: the output's spender is x; y's BEEF again, and a new spend of it, refused ERR_SPENT.
+    const leaves = [_][32]u8{ x.txid, filler(0x51) };
+    const hx = try w.block(&leaves);
+    try std.testing.expect((try w.h.proof(a, x.txid, try pathOf(a, hx, &leaves, 0))) == .ok);
+    try std.testing.expectEqualSlices(u8, &x.txid, &(try w.h.spentBy(a, m.tx.txid, 0)).?);
+    const v = try spend(a, m.tx, &.{0}, 0x56);
+    const again = (try w.h.submit(a, try beefV2(a, v.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = v } }))).?;
+    try std.testing.expectEqual(@as(u16, 409), again.status);
+    try std.testing.expectEqualStrings("ERR_SPENT", again.code);
+    try std.testing.expect(contains(again.reason, &hdr.toHex(x.txid)));
     // Two of one BEEF spend one output.
     const q1 = try spend(a, z, &.{0}, 0x54);
     const q2 = try spend(a, z, &.{0}, 0x55);
@@ -1073,112 +1075,7 @@ test "G4: two spends of one output race — the first lands, the second's part i
     try expectNoRaw(&w.h);
 }
 
-test "a rejection: the input cascade to held spenders (root, cause), the statement linked; a later proof overrides it and revives the spenders; refused when unknown, proven, or under a proven descendant; a held rejected transaction arriving with its BUMP is mined" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var w = try World.init(a);
-    const m = try minedFund(&w, 7, 3);
-    const t = try spend(a, m.tx, &.{0}, 0x71);
-    const u = try spend(a, t, &.{0}, 0x72);
-    const v = try spend(a, u, &.{0}, 0x75);
-    try w.submit(try beefV2(a, v.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = t }, .{ .tx = u }, .{ .tx = v } }));
-    const unknown = (try w.h.reject(a, @splat(0x99), "no")).?;
-    try std.testing.expectEqual(@as(u16, 404), unknown.status);
-    try std.testing.expectEqualStrings("ERR_UNKNOWN", unknown.code);
-
-    try std.testing.expect((try w.h.reject(a, t.txid, "double spent elsewhere")) == null);
-    try w.expectWord("rejected", t);
-    try w.expectWord("rejected", u);
-    try w.expectWord("rejected", v);
-    const tf = try w.h.latest(a, try facts.txName(a, t.txid));
-    try std.testing.expect(w.h.blocks.contains(tf.?.record.getCid("statement").?));
-    const uf = try w.fact(u);
-    try std.testing.expectEqualStrings("input", uf.getText("reason").?);
-    try std.testing.expectEqualSlices(u8, &t.txid, &facts.txOfLink(uf.get("root")).?);
-    try std.testing.expectEqualSlices(u8, tf.?.cid, uf.getCid("cause").?);
-    // v's root is t too (its parent's root), its cause u's record.
-    const vf = try w.fact(v);
-    try std.testing.expectEqualSlices(u8, &t.txid, &facts.txOfLink(vf.get("root")).?);
-    try std.testing.expectEqualStrings("rolledBack", (try w.h.latest(a, try facts.outputName(a, t.txid, 0))).?.record.getText("state").?);
-
-    // A proof of t overrides: mined; u and v revived to pending, handed on again.
-    const leaves = [_][32]u8{ t.txid, filler(0x71) };
-    const h = try w.block(&leaves);
-    try std.testing.expect((try w.h.proof(a, t.txid, try pathOf(a, h, &leaves, 0))) == .ok);
-    try w.expectWord("mined", t);
-    try w.expectWord("pending", u);
-    try w.expectWord("pending", v);
-    try std.testing.expectEqual(@as(usize, 2), try w.handed(u));
-    try std.testing.expectEqualStrings("spent", (try w.h.latest(a, try facts.outputName(a, t.txid, 0))).?.record.getText("state").?);
-    const proven = (try w.h.reject(a, t.txid, "no")).?;
-    try std.testing.expectEqual(@as(u16, 409), proven.status);
-
-    // Under a proven descendant: refused.
-    const p = try spend(a, m.tx, &.{1}, 0x73);
-    const g = try spend(a, p, &.{0}, 0x74);
-    try w.submit(try beefV2(a, g.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = p }, .{ .tx = g } }));
-    const gl = [_][32]u8{ g.txid, filler(0x74) };
-    const gh = try w.block(&gl);
-    try std.testing.expect((try w.h.proof(a, g.txid, try pathOf(a, gh, &gl, 0))) == .ok);
-    const under = (try w.h.reject(a, p.txid, "no")).?;
-    try std.testing.expectEqual(@as(u16, 409), under.status);
-    try std.testing.expect(contains(under.reason, "descendant"));
-    try w.expectWord("pending", p);
-
-    // A held rejected transaction arriving with its BUMP beside a new child: mined; the child pending.
-    const r = try spend(a, m.tx, &.{2}, 0x76);
-    try w.submit(try beefV2(a, r.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = r } }));
-    try std.testing.expect((try w.h.reject(a, r.txid, "no")) == null);
-    const rl = [_][32]u8{ r.txid, filler(0x76) };
-    const rh = try w.block(&rl);
-    const s = try spend(a, r, &.{0}, 0x77);
-    try w.submit(try beefV2(a, s.txid, &.{try pathOf(a, rh, &rl, 0)}, &.{ .{ .tx = r, .bump = 0 }, .{ .tx = s } }));
-    try w.expectWord("mined", r);
-    try w.expectWord("pending", s);
-    try expectNoRaw(&w.h);
-}
-
-test "G5: a rejection races a proof — (i) the proof lands first: the rejection's part refused, its rerun refused proven; (ii) the rejection first: the proof overrides; (iii) the proof's root not ours yet: rejected until the header's follow-on mines it" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var w = try World.init(a);
-    const m = try minedFund(&w, 8, 3);
-    var ts: [3]Tx = undefined;
-    for (&ts, 0..) |*t, i| {
-        t.* = try spend(a, m.tx, &.{@intCast(i)}, 0x81 + @as(u8, @intCast(i)));
-        try w.submit(try beefV2(a, t.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = t.* } }));
-    }
-    // (i)
-    const l0 = [_][32]u8{ ts[0].txid, filler(0x81) };
-    const h0 = try w.block(&l0);
-    const st = try test_host.statement(a, ts[0].txid, "r");
-    const rej = (try module.rejectRecord(a, w.h.reader(), ts[0].txid, "r", st.cid, st.bytes)).ok;
-    try std.testing.expect(reliesOn(rej, try facts.txName(a, ts[0].txid)) or rej.writes.len > 0);
-    try std.testing.expect((try w.h.proof(a, ts[0].txid, try pathOf(a, h0, &l0, 0))) == .ok);
-    try std.testing.expectError(error.Refused, w.h.commit(rej));
-    try std.testing.expectEqual(@as(u16, 409), (try module.rejectRecord(a, w.h.reader(), ts[0].txid, "r", st.cid, st.bytes)).refused.status);
-    try w.expectWord("mined", ts[0]);
-    // (ii)
-    try std.testing.expect((try w.h.reject(a, ts[1].txid, "r")) == null);
-    try w.expectWord("rejected", ts[1]);
-    const l1 = [_][32]u8{ ts[1].txid, filler(0x82) };
-    const h1 = try w.block(&l1);
-    try std.testing.expect((try w.h.proof(a, ts[1].txid, try pathOf(a, h1, &l1, 0))) == .ok);
-    try w.expectWord("mined", ts[1]);
-    try std.testing.expectEqual(read.Status.proven, try w.status(ts[1]));
-    // (iii)
-    try std.testing.expect((try w.h.reject(a, ts[2].txid, "r")) == null);
-    const l2 = [_][32]u8{ ts[2].txid, filler(0x83) };
-    try std.testing.expect((try w.h.proof(a, ts[2].txid, try pathOf(a, w.nextHeight(), &l2, 0))) == .ok);
-    try w.expectWord("rejected", ts[2]);
-    try std.testing.expectEqual(read.Status.dead, try w.status(ts[2]));
-    _ = try w.block(&l2);
-    try w.expectWord("mined", ts[2]);
-}
-
-test "a reorg: mined goes back to pending (reorged, linking the header now there), handed on again; a leaf linked before it is held arrives pending; back again, both mined" {
+test "a reorg: the proof under the replaced root stated stale (chain/proof/tx and the spend it proved: the zero hash), the header fact naming the new header; a leaf recorded before it was held is not proven; back again, proven again (new versions)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1192,37 +1089,51 @@ test "a reorg: mined goes back to pending (reorged, linking the header now there
     const root = try rootOf(a, &leaves);
     const h = try w.block(&leaves);
     const raw_a = w.hs.raws.items[h];
-    // t's path covers x (its sibling): x linked, not held.
+    // t's path covers x (its sibling, not held): only t recorded and proven.
     try std.testing.expect((try w.h.proof(a, t.txid, try pathOf(a, h, &leaves, 0))) == .ok);
-    try w.expectWord("mined", t);
-    try std.testing.expect((try w.h.latest(a, try facts.provenName(a, x.txid, root))) != null);
-    try w.expectWord(null, x);
+    try std.testing.expect(try w.h.proven(a, t.txid));
+    try std.testing.expect((try w.h.latest(a, try facts.proofRootName(a, root, x.txid))) == null);
+    try std.testing.expectEqualSlices(u8, &t.txid, &(try w.h.spentBy(a, m.tx.txid, 0)).?);
+    const rec_t = (try w.h.proofRecord(a, t.txid)).?;
 
-    // Out: two other headers from ha.
+    // Out: two other headers from ha. t's proof and its spend: the zero hash.
     w.hs.fork(ha);
     const out = (try w.h.take(a, ha + 1, try run(&w, 2))).ok;
     try std.testing.expectEqual(@as(u32, 1), out.result.replaced);
-    try w.expectWord("pending", t);
-    const tf = try w.fact(t);
-    try std.testing.expectEqualStrings("reorged", tf.getText("reason").?);
-    try std.testing.expectEqualSlices(u8, (try w.h.reader().header(a, h)).?.cid, tf.getCid("header").?);
-    try std.testing.expectEqual(@as(usize, 2), try w.handed(t));
-    // x arrives: not proven on our chain now.
+    try std.testing.expect(!try w.h.proven(a, t.txid));
+    const pt = (try w.h.latest(a, try facts.proofTxName(a, t.txid))).?;
+    try std.testing.expectEqualSlices(u8, facts.zero(.dag_cbor), pt.cid);
+    try std.testing.expectEqual(@as(u64, 2), pt.version);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &(try w.h.spentBy(a, m.tx.txid, 0)).?);
+    // The height fact names the new header; the old header's hash and root facts stay.
+    const now = (try w.h.reader().header(a, h)).?;
+    try std.testing.expect(!std.mem.eql(u8, &now.header.?.hash, &hdr.hash(&raw_a)));
+    try std.testing.expectEqual(@as(usize, 2), w.h.history(try facts.headerHeightName(a, h)).len);
+    try std.testing.expect((try w.h.latest(a, try facts.headerRootName(a, root))) != null);
+    // The header op over a replaced header: not our best chain's; the new one is, at its height.
+    try std.testing.expectEqual(@as(u16, 422), (try module.header(a, w.h.reader(), &raw_a)).refused.status);
+    try std.testing.expectEqual(h, (try module.header(a, w.h.reader(), &w.hs.raws.items[h])).pass);
+    // x arrives: not proven on our chain now (its leaf was not recorded: it was not held).
     try w.submit(try beefV2(a, x.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = x } }));
-    try w.expectWord("pending", x);
-    // Back: the first branch, heavier now.
+    try std.testing.expect(!try w.h.proven(a, x.txid));
+    // Back: the first branch, heavier now. t proven again (a new version, the same record).
     w.hs.fork(ha);
     try w.hs.raws.append(a, raw_a);
     const more = try run(&w, 2);
     const back = (try w.h.take(a, ha + 1, &.{ &raw_a, more[0], more[1] })).ok;
     try std.testing.expectEqual(@as(u32, 2), back.result.replaced);
-    try w.expectWord("mined", t);
-    try w.expectWord("mined", x);
-    try std.testing.expectEqual(@as(u64, h), (try w.fact(x)).getUint("height").?);
+    try std.testing.expect(try w.h.proven(a, t.txid));
+    const pt3 = (try w.h.latest(a, try facts.proofTxName(a, t.txid))).?;
+    try std.testing.expectEqual(@as(u64, 3), pt3.version);
+    try std.testing.expectEqualSlices(u8, rec_t, pt3.cid);
+    try std.testing.expectEqualSlices(u8, &t.txid, &(try w.h.spentBy(a, m.tx.txid, 0)).?);
+    // x: a proof now covers it (its own), proven.
+    try std.testing.expect((try w.h.proof(a, x.txid, try pathOf(a, h, &leaves, 1))) == .ok);
+    try std.testing.expect(try w.h.proven(a, x.txid));
     try expectNoRaw(&w.h);
 }
 
-test "a proof: refused when not held (404) or malformed, trailing, conflicting or not covering it (422); a path covering a held sibling mines both" {
+test "a proof: refused when not held (404) or malformed, trailing, conflicting or not covering it (422); a path covering a held sibling proves both; from a check, a root not our best chain's refused (nothing written), from the host recorded under its root" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1232,36 +1143,52 @@ test "a proof: refused when not held (404) or malformed, trailing, conflicting o
     const u = try spend(a, m.tx, &.{1}, 0xb2);
     try w.submit(try beefV2(a, u.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = t }, .{ .tx = u } }));
     const leaves = [_][32]u8{ filler(0xb1), t.txid, u.txid, filler(0xb2) };
+    const root = try rootOf(a, &leaves);
+    // From a check, before the block's header: UnknownHeader, nothing written; from the host, recorded.
+    const early = try pathOf(a, w.nextHeight(), &leaves, 1);
+    const c0 = w.h.commits;
+    const ru = (try w.h.proofFrom(a, t.txid, early, .check)).refused;
+    try std.testing.expectEqual(@as(u16, 422), ru.status);
+    try std.testing.expectEqualStrings("ERR_PROOF", ru.code);
+    try expectRefused(ru, "UnknownHeader");
+    try std.testing.expectEqual(c0, w.h.commits);
     const h = try w.block(&leaves);
     const path = try pathOf(a, h, &leaves, 1);
     const code = struct {
-        fn f(o: module.PartOut) u16 {
+        fn f(o: module.ProofOut) u16 {
             return switch (o) {
                 .ok => 0,
                 .refused => |r| r.status,
             };
         }
     }.f;
-    try std.testing.expectEqual(@as(u16, 404), code(try module.proof(a, w.h.reader(), @splat(0x77), path)));
-    try std.testing.expectEqual(@as(u16, 422), code(try module.proof(a, w.h.reader(), t.txid, path[0 .. path.len - 3])));
-    try std.testing.expectEqual(@as(u16, 422), code(try module.proof(a, w.h.reader(), t.txid, try std.mem.concat(a, u8, &.{ path, &.{0} }))));
-    try std.testing.expectEqual(@as(u16, 422), code(try module.proof(a, w.h.reader(), u.txid, path)));
+    try std.testing.expectEqual(@as(u16, 404), code(try module.proofBytes(a, w.h.reader(), @splat(0x77), path, .host)));
+    try std.testing.expectEqual(@as(u16, 422), code(try module.proofBytes(a, w.h.reader(), t.txid, path[0 .. path.len - 3], .host)));
+    try std.testing.expectEqual(@as(u16, 422), code(try module.proofBytes(a, w.h.reader(), t.txid, try std.mem.concat(a, u8, &.{ path, &.{0} }), .host)));
+    try std.testing.expectEqual(@as(u16, 422), code(try module.proofBytes(a, w.h.reader(), u.txid, path, .host)));
     // A node given at level 1 that its children do not make.
     var mp = try MerklePath.parse(a, try pathOf(a, h, &leaves, 2));
     mp.path[1] = try a.dupe(PE, &.{ .{ .offset = 0, .hash = .{ .bytes = @splat(9) } }, .{ .offset = 1, .hash = .{ .bytes = (try treeOf(a, &leaves))[1][1] } } });
     mp.path[0] = try a.dupe(PE, &.{ .{ .offset = 0, .hash = .{ .bytes = leaves[0] } }, .{ .offset = 1, .hash = .{ .bytes = leaves[1] } }, mp.path[0][0], mp.path[0][1] });
-    try std.testing.expectEqual(@as(u16, 422), code(try module.proof(a, w.h.reader(), u.txid, try mp.bytes(a))));
-    try w.expectWord("pending", t);
-    // A path for u whose level 0 gives t too: both mined.
+    try std.testing.expectEqual(@as(u16, 422), code(try module.proofBytes(a, w.h.reader(), u.txid, try mp.bytes(a), .host)));
+    try std.testing.expect(!try w.h.proven(a, t.txid));
+    // A path for u whose level 0 gives t too: both proven, one BUMP record.
     var both = try MerklePath.parse(a, try pathOf(a, h, &leaves, 2));
     both.path[0] = try a.dupe(PE, &.{ .{ .offset = 0, .hash = .{ .bytes = leaves[0] } }, .{ .offset = 1, .hash = .{ .bytes = leaves[1] } }, both.path[0][0], both.path[0][1] });
     both.path[1] = &.{};
-    try std.testing.expect((try w.h.proof(a, u.txid, try both.bytes(a))) == .ok);
-    try w.expectWord("mined", t);
-    try w.expectWord("mined", u);
+    const ok = (try w.h.proof(a, u.txid, try both.bytes(a))).ok;
+    try std.testing.expectEqual(h, ok.height);
+    try std.testing.expect(try w.h.proven(a, t.txid));
+    try std.testing.expect(try w.h.proven(a, u.txid));
+    try std.testing.expectEqualSlices(u8, (try w.h.proofRecord(a, t.txid)).?, (try w.h.proofRecord(a, u.txid)).?);
+    // The root fact names the record t's proof/tx names.
+    try std.testing.expectEqualSlices(u8, (try w.h.latest(a, try facts.proofRootName(a, root, t.txid))).?.cid, (try w.h.proofRecord(a, t.txid)).?);
+    // From a check, a proof the chain holds proven on our best chain: passes, nothing new.
+    const again = (try w.h.proofFrom(a, t.txid, path, .check)).ok;
+    try std.testing.expectEqual(h, again.height);
 }
 
-test "G1/G2: a part relying on a fact that moved is refused — a proof part once its header is replaced, a follow-on part once a header write moved its header, a recording once its parent's status moved; rerun, each decides afresh" {
+test "G1/G2: a part relying on a fact that moved is refused — a proof part once its header is replaced, a recording once a spend it read moved; rerun, each decides afresh" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1274,41 +1201,35 @@ test "G1/G2: a part relying on a fact that moved is refused — a proof part onc
     const h = try w.block(&leaves);
     const path = try pathOf(a, h, &leaves, 0);
     // The proof part relies on its header fact (never the tip).
-    const pp = (try module.proof(a, w.h.reader(), t.txid, path)).ok;
-    try std.testing.expect(reliesOn(pp, try facts.headerName(a, h)));
+    const pp = (try module.proofBytes(a, w.h.reader(), t.txid, path, .host)).ok.part;
+    try std.testing.expect(reliesOn(pp, try facts.headerHeightName(a, h)));
     try std.testing.expect(!reliesOn(pp, facts.tip_name));
     w.hs.fork(ha);
     _ = (try w.h.take(a, ha + 1, try run(&w, 2))).ok;
     try std.testing.expectError(error.Refused, w.h.commit(pp));
+    // Rerun: recorded under its own root, not proven.
     try std.testing.expect((try w.h.proof(a, t.txid, path)) == .ok);
-    try w.expectWord("pending", t);
+    try std.testing.expect(!try w.h.proven(a, t.txid));
+    try std.testing.expect((try w.h.latest(a, try facts.proofRootName(a, try rootOf(a, &leaves), t.txid))) != null);
 
-    // A follow-on part made, then a header write lands before it.
-    w.hs.fork(ha);
-    const same_root = try a.dupe(u8, try w.hs.next(try rootOf(a, &leaves)));
-    const more = try run(&w, 2);
-    const ho = (try module.headers(a, w.h.reader(), .{ .from = ha + 1, .raws = &.{ same_root, more[0], more[1] } })).ok;
-    try w.h.commit(ho.part);
-    const fp = try module.follow(a, w.h.reader(), ho.owed);
-    try std.testing.expect(reliesOn(fp, try facts.headerName(a, ha + 1)));
-    w.hs.fork(ha);
-    _ = (try w.h.take(a, ha + 1, try run(&w, 4))).ok;
-    try std.testing.expectError(error.Refused, w.h.commit(fp));
-    try w.expectWord("pending", t);
-
-    // A recording relying on its held parent's status; the parent rejected in between.
-    const u = try spend(a, t, &.{0}, 0xa2);
-    const bu = try beefV2(a, u.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = t }, .{ .tx = u } });
+    // A recording of a spend of m:1 relying on that output's spend fact; a rival spender proven in
+    // between: refused, and its rerun says ERR_SPENT.
+    const u = try spend(a, m.tx, &.{1}, 0xa2);
+    const r = try spend(a, m.tx, &.{1}, 0xa3);
+    const bu = try beefV2(a, u.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = u } });
     const ru = try recordOf(&w, try passOf(try w.h.check(a, bu)));
-    try std.testing.expect(reliesOn(ru, try facts.txName(a, t.txid)));
-    try std.testing.expect((try w.h.reject(a, t.txid, "r")) == null);
+    try std.testing.expect(reliesOn(ru, try facts.spendName(a, m.tx.txid, 1)));
+    try w.submit(try beefV2(a, r.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = r } }));
+    const rl = [_][32]u8{ r.txid, filler(0xa3) };
+    const rh = try w.block(&rl);
+    try std.testing.expect((try w.h.proof(a, r.txid, try pathOf(a, rh, &rl, 0))) == .ok);
     try std.testing.expectError(error.Refused, w.h.commit(ru));
-    try std.testing.expectEqualStrings("ERR_HELD", (try w.h.submit(a, bu)).?.code);
-    try w.expectWord(null, u);
+    try std.testing.expectEqualStrings("ERR_SPENT", (try w.h.submit(a, bu)).?.code);
+    try std.testing.expect(!w.h.blocks.contains(&store.hashCid(.tx, u.txid)));
     try expectNoRaw(&w.h);
 }
 
-test "a proven double spend: the held unproven spender of the same output lost to it (by, proof), its spender lost by the input cascade; the output spent by the proven one" {
+test "a proven double spend: the output's spend fact names the proven spender; an unproven rival stays held and unproven; a BEEF of a further spend of the output refused ERR_SPENT" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1318,22 +1239,24 @@ test "a proven double spend: the held unproven spender of the same output lost t
     const c = try spend(a, x, &.{0}, 0xc2);
     try w.submit(try beefV2(a, c.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = x }, .{ .tx = c } }));
     const y = try spend(a, m.tx, &.{0}, 0xc3);
-    const leaves = [_][32]u8{ y.txid, filler(0xc3) };
-    const h = try w.block(&leaves);
-    try w.submit(try beefV2(a, y.txid, &.{try pathOf(a, h, &leaves, 0)}, &.{.{ .tx = y, .bump = 0 }}));
-    try w.expectWord("mined", y);
-    try w.expectWord("lost", x);
-    const xf = try w.fact(x);
-    try std.testing.expectEqualSlices(u8, &y.txid, &facts.txOfLink(xf.get("by")).?);
-    try std.testing.expectEqualSlices(u8, (try w.fact(y)).getCid("proof").?, xf.getCid("proof").?);
-    try w.expectWord("lost", c);
-    try std.testing.expectEqualStrings("input", (try w.fact(c)).getText("reason").?);
-    const o = (try w.h.latest(a, try facts.outputName(a, m.tx.txid, 0))).?.record;
-    try std.testing.expectEqualSlices(u8, &y.txid, &facts.txOfLink(o.get("spentBy")).?);
-    try expectNoRaw(&w.h);
+    const yl = [_][32]u8{ y.txid, filler(0xc3) };
+    const yh = try w.block(&yl);
+    // y arrives proven (its BUMP): the spend fact names it.
+    try w.submit(try beefV2(a, y.txid, &.{ m.bump, try pathOf(a, yh, &yl, 0) }, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = y, .bump = 1 } }));
+    try std.testing.expect(try w.h.proven(a, y.txid));
+    try std.testing.expectEqualSlices(u8, &y.txid, &(try w.h.spentBy(a, m.tx.txid, 0)).?);
+    try std.testing.expect(!try w.h.proven(a, x.txid));
+    try std.testing.expect(w.h.blocks.contains(&store.hashCid(.tx, x.txid)));
+    // The proven spender's BEEF for the host's spend message.
+    const sb = (try module.spendBeef(a, w.h.reader(), m.tx.txid, 0)).?;
+    const b = try beef.parse(a, sb);
+    try std.testing.expectEqualSlices(u8, &y.txid, &b.subject().?);
+    try std.testing.expectEqual(@as(usize, 1), b.bumps.len);
+    const z = try spend(a, m.tx, &.{0}, 0xc4);
+    try std.testing.expectEqualStrings("ERR_SPENT", (try w.h.submit(a, try beefV2(a, z.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = z } }))).?.code);
 }
 
-test "checkBeef: the check and its recording in one call — the same part as the recording of the check's pass, the subject's status and version after it; a refusal as the check's; run again over the chain it wrote, the same status and no write" {
+test "checkBeef: the check and its recording in one call — the same part as the recording of the check's pass; a refusal as the check's; run again over the chain it wrote, the same subject, an empty part" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1341,90 +1264,20 @@ test "checkBeef: the check and its recording in one call — the same part as th
     const m = try minedFund(&w, 0xd, 1);
     const x = try spend(a, m.tx, &.{0}, 0xd1);
     const bytes = try beefV2(a, x.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = x } });
-    const got = (try module.checkBeef(a, w.h.reader(), try test_host.objectOfWire(a, bytes))).pass;
+    const obj = try test_host.objectOfWire(a, bytes);
+    const got = (try module.checkBeef(a, w.h.reader(), obj)).pass;
     try std.testing.expectEqualSlices(u8, &x.txid, &got.pass.txid);
-    try expectSamePart(try recordOf(&w, try passOf(try w.h.check(a, bytes))), got.part);
-    try std.testing.expectEqualStrings("pending", got.status);
-    try std.testing.expectEqual(@as(u64, 1), got.version);
+    try expectSamePart(try recordOf(&w, got.pass), got.part);
     try w.h.commit(got.part);
-    try w.expectWord("pending", x);
-    const again = (try module.checkBeef(a, w.h.reader(), try test_host.objectOfWire(a, bytes))).pass;
+    try std.testing.expect(w.h.blocks.contains(&store.hashCid(.tx, x.txid)));
+    const again = (try module.checkBeef(a, w.h.reader(), obj)).pass;
+    try std.testing.expectEqualSlices(u8, &x.txid, &again.pass.txid);
     try std.testing.expectEqual(@as(usize, 0), again.part.writes.len);
-    try std.testing.expectEqualStrings("pending", again.status);
-    try std.testing.expectEqual(@as(u64, 1), again.version);
-    // A second spend of the same output: the check's refusal, as it is.
-    const y = try spend(a, m.tx, &.{0}, 0xd2);
-    const r = (try module.checkBeef(a, w.h.reader(), try test_host.objectOfWire(a, try beefV2(a, y.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = y } })))).refused;
-    try std.testing.expectEqualStrings("ERR_SPENT", r.code);
-}
-
-test "statusOf: a followed transaction's status as held — pending with no proof; mined with its BUMP and header (the BUMP covers it under the header's root, the header meets its target); lost with the proven spender's bytes, BUMP and header; an output spent with its spender's bytes; not held: null" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var w = try World.init(a);
-    const m = try minedFund(&w, 0xe, 1);
-    const x = try spend(a, m.tx, &.{0}, 0xe1);
-    try w.submit(try beefV2(a, x.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = x } }));
-    try std.testing.expect((try module.statusOf(a, w.h.reader(), filler(0xe0), null)) == null);
-    const px = (try module.statusOf(a, w.h.reader(), x.txid, null)).?;
-    try std.testing.expectEqualStrings("pending", px.get("record").?.getText("status").?);
-    try std.testing.expect(px.get("proof") == null);
-    try std.testing.expectEqualSlices(u8, x.raw, px.getBytes("tx").?);
-    // Mined: the BUMP and the header.
-    const pm = (try module.statusOf(a, w.h.reader(), m.tx.txid, null)).?;
-    try std.testing.expectEqualStrings("mined", pm.get("record").?.getText("status").?);
-    const pr = pm.get("proof").?;
-    var cur: usize = 0;
-    const mp = try MerklePath.parseFromCursor(a, pr.getBytes("bump").?, &cur);
-    const head = try hdr.Header.parse(pr.getBytes("header").?);
-    try std.testing.expectEqualSlices(u8, &head.merkle_root, &beef.rootFor(a, mp, m.tx.txid).?);
-    try std.testing.expect(hdr.powOk(pr.getBytes("header").?[0..80]));
-    // The output m.0, spent by x.
-    const po = (try module.statusOf(a, w.h.reader(), m.tx.txid, 0)).?;
-    try std.testing.expectEqualStrings("spent", po.get("record").?.getText("state").?);
-    try std.testing.expectEqualSlices(u8, x.raw, po.getBytes("spender").?);
-    // A proven double spend: x lost to y, with y's bytes, BUMP and header.
-    const y = try spend(a, m.tx, &.{0}, 0xe2);
-    const leaves = [_][32]u8{ y.txid, filler(0xe2) };
-    const h = try w.block(&leaves);
-    try w.submit(try beefV2(a, y.txid, &.{try pathOf(a, h, &leaves, 0)}, &.{.{ .tx = y, .bump = 0 }}));
-    const pl = (try module.statusOf(a, w.h.reader(), x.txid, null)).?;
-    try std.testing.expectEqualStrings("lost", pl.get("record").?.getText("status").?);
-    try std.testing.expectEqualSlices(u8, y.raw, pl.getBytes("spender").?);
-    var c2: usize = 0;
-    const yp = try MerklePath.parseFromCursor(a, pl.get("proof").?.getBytes("bump").?, &c2);
-    try std.testing.expect(beef.rootFor(a, yp, y.txid) != null);
-    try std.testing.expect(pl.getUint("version").? > px.getUint("version").?);
-}
-
-test "Q-K: a rejection's part relies on the rejected transaction's output facts and its descendants' status facts — a spender added, or a descendant proven, in between refuses it" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var w = try World.init(a);
-    const m = try minedFund(&w, 0xd, 2);
-    const t = try spend(a, m.tx, &.{0}, 0xd1);
-    try w.submit(try beefV2(a, t.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = t } }));
-    const st = try test_host.statement(a, t.txid, "r");
-    const rej = (try module.rejectRecord(a, w.h.reader(), t.txid, "r", st.cid, st.bytes)).ok;
-    try std.testing.expect(reliesOn(rej, try facts.outputName(a, t.txid, 0)));
-    const u = try spend(a, t, &.{0}, 0xd2);
-    try w.submit(try beefV2(a, u.txid, &.{m.bump}, &.{ .{ .tx = m.tx, .bump = 0 }, .{ .tx = t }, .{ .tx = u } }));
-    try std.testing.expectError(error.Refused, w.h.commit(rej));
-
-    // A held descendant proven in between.
-    const rej2 = (try module.rejectRecord(a, w.h.reader(), t.txid, "r", st.cid, st.bytes)).ok;
-    try std.testing.expect(reliesOn(rej2, try facts.txName(a, u.txid)) or blk: {
-        for (rej2.writes) |x| if (std.mem.eql(u8, x.name, try facts.txName(a, u.txid))) break :blk true;
-        break :blk false;
-    });
-    const ul = [_][32]u8{ u.txid, filler(0xd2) };
-    const uh = try w.block(&ul);
-    try std.testing.expect((try w.h.proof(a, u.txid, try pathOf(a, uh, &ul, 0))) == .ok);
-    try std.testing.expectError(error.Refused, w.h.commit(rej2));
-    try std.testing.expectEqual(@as(u16, 409), (try w.h.reject(a, t.txid, "r")).?.status);
-    try w.expectWord("pending", t);
+    // A refusal: the check's.
+    const lone = try spend(a, try fund(a, 0xd3, 1), &.{0}, 0xd2);
+    const r = (try module.checkBeef(a, w.h.reader(), try test_host.objectOfWire(a, try beefV2(a, lone.txid, &.{}, &.{.{ .tx = lone }})))).refused;
+    try std.testing.expectEqualStrings("ERR_HELD", r.code);
+    try expectRefused(r, "MissingInput");
 }
 
 // ---------------------------------------------------------------- the node's transaction rules (bsvz)

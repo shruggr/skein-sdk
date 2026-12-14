@@ -354,7 +354,7 @@ test "the chain slice: sourceQuery sets `source` on the facts query; a subscript
     try std.testing.expectEqualStrings("chain/tip", sq.get("name").?.string);
     try std.testing.expectEqual(@as(usize, 3), sq.map.len);
     try std.testing.expectEqualStrings("sub", SUB_SERVICE);
-    try std.testing.expectEqualStrings("chain/chain/tx/ab", try subscriptionPath(a, "chain", "chain/tx/ab"));
+    try std.testing.expectEqualStrings("chain/chain/proof/tx/ab", try subscriptionPath(a, "chain", "chain/proof/tx/ab"));
     const f = try subscriptionRecord(a, "txstatus/status", false);
     try std.testing.expectEqual(@as(usize, 1), f.map.len);
     try std.testing.expectEqualStrings("txstatus/status", f.get("route").?.string);

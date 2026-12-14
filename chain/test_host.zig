@@ -1,6 +1,7 @@
 //! A host for the chain module's tests: the chain area in memory (every version of every fact, the
-//! blocks, the validated set), the reads the module takes (`read.Reader`, `header(h)` answered from the
-//! header facts as the Go host's memory holds them), and a part committed as the Go host commits it
+//! blocks, the validated set), the reads the module takes (`read.Reader`, `header(h)` and `height(hash)`
+//! answered from the header facts as the Go host's memory holds them), and a part committed as the Go
+//! host commits it
 //! (plan-chain-module.md 5.2.7): each write's base version still the latest (holding the record read)
 //! and its next version absent or this very record, each reliance still holding; else nothing written
 //! (error.Refused). Single-threaded: a part made and committed later is a part made from a snapshot.
@@ -17,12 +18,10 @@ const Allocator = std.mem.Allocator;
 
 pub const Host = struct {
     a: Allocator,
-    /// name → the record CID of each version (index 0: version 1).
+    /// name → the value CID of each version (index 0: version 1).
     versions: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
     blocks: std.StringHashMapUnmanaged([]const u8) = .empty,
     validated: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
-    /// The follow-on owed by a header write that landed (the note the Go host writes with it).
-    owed: ?module.Owed = null,
     commits: usize = 0,
 
     pub fn init(a: Allocator) Host {
@@ -41,48 +40,61 @@ pub const Host = struct {
 
     pub fn latest(h: *Host, a: Allocator, name: []const u8) !?read.Fact {
         const l = h.latestCid(name) orelse return null;
-        return .{ .name = try a.dupe(u8, name), .version = l.version, .cid = l.cid, .record = try cbor.decode(a, h.blocks.get(l.cid).?) };
+        return .{ .name = try a.dupe(u8, name), .version = l.version, .cid = l.cid };
     }
 
-    /// Every version of a fact, oldest first.
-    pub fn history(h: *Host, a: Allocator, name: []const u8) ![]const cbor.Value {
+    /// Every value a fact has named, oldest first.
+    pub fn history(h: *Host, name: []const u8) []const []const u8 {
         const vs = h.versions.get(name) orelse return &.{};
-        const out = try a.alloc(cbor.Value, vs.items.len);
-        for (vs.items, out) |c, *o| o.* = try cbor.decode(a, h.blocks.get(c).?);
-        return out;
+        return vs.items;
     }
 
-    /// The statuses a transaction's fact has said, oldest first.
-    pub fn said(h: *Host, a: Allocator, txid: [32]u8) ![]const []const u8 {
-        const hs = try h.history(a, try facts.txName(a, txid));
-        const out = try a.alloc([]const u8, hs.len);
-        for (hs, out) |r, *o| o.* = r.getText("status").?;
-        return out;
+    /// The BUMP record `chain/proof/tx/<txid>` names now, or null: none, or the zero hash.
+    pub fn proofRecord(h: *Host, a: Allocator, txid: [32]u8) !?[]const u8 {
+        const f = (try h.latest(a, try facts.proofTxName(a, txid))) orelse return null;
+        if (facts.isZero(f.cid)) return null;
+        return f.cid;
     }
 
-    /// The latest status word, or null: not held.
-    pub fn word(h: *Host, a: Allocator, txid: [32]u8) !?[]const u8 {
-        const f = (try h.latest(a, try facts.txName(a, txid))) orelse return null;
-        return f.record.getText("status").?;
+    /// Whether the transaction is proven on our best chain (read.provenAt).
+    pub fn proven(h: *Host, a: Allocator, txid: [32]u8) !bool {
+        return (try read.provenAt(h.reader(), a, txid)) != null;
     }
 
-    pub fn status(h: *Host, a: Allocator, txid: [32]u8) !read.Status {
-        return read.status(h.reader(), a, txid);
+    /// The transaction `chain/spend/<txid>.<vout>` names now: null when none, the zero hash's hash
+    /// (all zero) when stale.
+    pub fn spentBy(h: *Host, a: Allocator, txid: [32]u8, vout: u32) !?[32]u8 {
+        const f = (try h.latest(a, try facts.spendName(a, txid, vout))) orelse return null;
+        return lib.store.bitcoinHash(f.cid).?;
     }
 
     fn header(ptr: *anyopaque, a: Allocator, height: u32) anyerror!?read.HeaderAt {
         const h: *Host = @ptrCast(@alignCast(ptr));
-        const f = (try h.latest(a, try facts.headerName(a, height))) orelse return null;
-        const hc = f.record.getCid("header") orelse return .{ .version = f.version, .cid = f.cid, .header = null };
-        const raw = h.blocks.get(hc).?;
+        const f = (try h.latest(a, try facts.headerHeightName(a, height))) orelse return null;
+        if (facts.isZero(f.cid)) return .{ .version = f.version, .cid = f.cid, .header = null };
+        const raw = h.blocks.get(f.cid).?;
         const x = try hdr.Header.parse(raw);
         return .{ .version = f.version, .cid = f.cid, .header = .{ .hash = hdr.hash(raw[0..80]), .root = x.merkle_root, .time = x.time, .bits = x.bits } };
+    }
+
+    /// The height of a header our best chain has (memory's index by hash): its hash fact names it and
+    /// the height fact there names it too.
+    fn heightOf(ptr: *anyopaque, a: Allocator, hash: [32]u8) anyerror!?u32 {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        const f = (try h.latest(a, try facts.headerHashName(a, hash))) orelse return null;
+        var it = h.versions.iterator();
+        while (it.next()) |e| if (std.mem.startsWith(u8, e.key_ptr.*, facts.header_height_prefix)) {
+            const vs = e.value_ptr.items;
+            if (vs.len > 0 and std.mem.eql(u8, vs[vs.len - 1], f.cid)) return std.fmt.parseInt(u32, e.key_ptr.*[facts.header_height_prefix.len..], 10) catch null;
+        };
+        return null;
     }
 
     fn tipOf(ptr: *anyopaque, a: Allocator) anyerror!?read.Tip {
         const h: *Host = @ptrCast(@alignCast(ptr));
         const f = (try h.latest(a, facts.tip_name)) orelse return null;
-        return .{ .height = @intCast(f.record.getUint("height").?), .hash = try hdr.fromHex(f.record.getText("hash").?), .version = f.version, .cid = f.cid };
+        const rec = try cbor.decode(a, h.blocks.get(f.cid).?);
+        return .{ .height = @intCast(rec.getUint("height").?), .hash = try hdr.fromHex(rec.getText("hash").?), .version = f.version, .cid = f.cid };
     }
 
     fn latestFn(ptr: *anyopaque, a: Allocator, name: []const u8) anyerror!?read.Fact {
@@ -119,7 +131,7 @@ pub const Host = struct {
         return h.validated.contains(txid);
     }
 
-    const vtable = read.Reader.VTable{ .header = header, .tip = tipOf, .latest = latestFn, .under = underFn, .get = getFn, .validated = validatedFn };
+    const vtable = read.Reader.VTable{ .header = header, .height = heightOf, .tip = tipOf, .latest = latestFn, .under = underFn, .get = getFn, .validated = validatedFn };
 
     /// Commit a part as the host does: every condition first, then every write, or nothing.
     pub fn commit(h: *Host, p: module.Part) !void {
@@ -171,7 +183,7 @@ pub const Host = struct {
         try h.commit(out.ok.part);
     }
 
-    /// A header write, then its follow-on (each committed; the follow-on owed in between).
+    /// A header write, committed.
     pub fn take(h: *Host, a: Allocator, from: u32, raws: []const []const u8) !module.HeadersOut {
         return h.takeRule(a, from, raws, null);
     }
@@ -181,26 +193,26 @@ pub const Host = struct {
         const out = try module.headersRule(a, h.reader(), .{ .from = from, .raws = raws }, net, rule orelse net.rule());
         switch (out) {
             .err => return out,
-            .ok => |x| {
-                try h.commit(x.part);
-                h.owed = x.owed;
-                try h.followOn(a);
-            },
+            .ok => |x| try h.commit(x.part),
         }
         return out;
     }
 
-    /// The follow-on owed, if any: made and committed, the note then gone.
-    pub fn followOn(h: *Host, a: Allocator) !void {
-        const o = h.owed orelse return;
-        try h.commit(try module.follow(a, h.reader(), o));
-        h.owed = null;
+    /// A proof for a held transaction: the broadcaster's (`.host`), or a follower route's check
+    /// (`.check`, its BUMP's bytes as the BUMP type's object), committed when it passes.
+    pub fn proof(h: *Host, a: Allocator, txid: [32]u8, path: []const u8) !module.ProofOut {
+        return h.proofFrom(a, txid, path, .host);
     }
 
-    /// A proof for a held transaction (the broadcaster's).
-    pub fn proof(h: *Host, a: Allocator, txid: [32]u8, path: []const u8) !module.PartOut {
-        const out = try module.proof(a, h.reader(), txid, path);
-        if (out == .ok) try h.commit(out.ok);
+    pub fn proofFrom(h: *Host, a: Allocator, txid: [32]u8, path: []const u8, from: module.ProofFrom) !module.ProofOut {
+        const out = switch (from) {
+            .host => try module.proofBytes(a, h.reader(), txid, path, from),
+            .check => switch (try record.takeBump(a, path)) {
+                .refused => |r| module.ProofOut{ .refused = r },
+                .ok => |x| try module.proofObject(a, h.reader(), txid, try record.bumpObject(a, x.stored.record), from),
+            },
+        };
+        if (out == .ok) try h.commit(out.ok.part);
         return out;
     }
 
@@ -228,30 +240,7 @@ pub const Host = struct {
         }
         return null;
     }
-
-    /// A rejection through the chain instance: its recording (refused first when not held or proven),
-    /// committed.
-    pub fn reject(h: *Host, a: Allocator, txid: [32]u8, reason: []const u8) !?module.Refusal {
-        const st = try statement(a, txid, reason);
-        switch (try module.rejectRecord(a, h.reader(), txid, reason, st.cid, st.bytes)) {
-            .refused => |r| return r,
-            .ok => |p| try h.commit(p),
-        }
-        return null;
-    }
 };
-
-/// A signed request record's stand-in: `{kind: "request", payload: {txid, reason}}`.
-pub fn statement(a: Allocator, txid: [32]u8, reason: []const u8) !struct { cid: []const u8, bytes: []const u8 } {
-    const bytes = try cbor.encode(a, .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "kind", .value = .{ .text = "request" } },
-        .{ .key = "payload", .value = .{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "txid", .value = .{ .bytes = try a.dupe(u8, &txid) } },
-            .{ .key = "reason", .value = .{ .text = reason } },
-        }) } },
-    }) });
-    return .{ .cid = try a.dupe(u8, &cbor.cidOf(bytes)), .bytes = bytes };
-}
 
 /// An instance's blocks (a pass's), as a getter.
 pub const Inst = struct {

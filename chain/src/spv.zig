@@ -6,7 +6,7 @@
 //! (bsvz `ActivationHeights.blockValidationWord`: the era of the block the
 //! spend would be mined in, the tip's next, and of the coin it spends, its
 //! source's proven height). A txid-only entry is accepted only for a
-//! transaction we already hold (and is not dead); a raw copy of one we hold is
+//! transaction we already hold; a raw copy of one we hold is
 //! treated the same (its scripts are not run again: it was checked when it
 //! entered), as is one whose scripts this host's module passed lately
 //! (`validated`: a skip, never a fact). Before its scripts, every transaction no BUMP proves and not
@@ -22,7 +22,7 @@ const rules = bsvz.transaction.rules;
 pub const Error = error{ UnknownHeader, RootMismatch, NotInBump, MissingInput, UnknownTxidOnly, ScriptFailed, NotParentsFirst, OutOfMemory } || rules.Error;
 
 /// What SPV asks of the chain: a header's merkle root, a transaction we hold (one that entered
-/// through this verifier and is not dead — never merely bytes the store has for the hash), where a held
+/// through this verifier — never merely bytes the store has for the hash), where a held
 /// transaction is proven (the coin height of its outputs), whether its scripts passed lately; and the
 /// network's activation heights and the height a spend would be mined at (the tip's next).
 pub const Context = struct {

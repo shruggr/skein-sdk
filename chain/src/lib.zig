@@ -18,7 +18,7 @@ pub const facts = @import("facts.zig");
 pub const record = @import("record.zig");
 /// The read interface (`Reader`) and the reading rules every reader shares.
 pub const read = @import("read.zig");
-/// The chain module: headers, the follow-on, proofs, the transaction check and its recording, rejections.
+/// The chain module: headers, proofs, a header's standing, the transaction check and its recording, the reads the host's messages take.
 pub const module = @import("module.zig");
 /// bsvz itself, for programs built on this library.
 pub const bsvz = @import("bsvz");

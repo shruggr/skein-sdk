@@ -1,32 +1,40 @@
 //! The chain module (plan-chain-module.md section 5): the chain's rules in one place. It reads the
 //! chain area through `read.Reader` and writes nothing: every method returns what it decided — the
-//! fact writes (name, the base version it read, the new record's CID), the blocks, the reliances
-//! (name, version, record CID: version 0 is "no fact") — and the host turns that into one conditioned write (each base version still the latest, each
-//! reliance still holding; else nothing is written and the method is run again from a fresh read).
-//! It keeps nothing between calls: the same reads give the same answer.
+//! fact writes (name, the base version it read, the new value's CID), the blocks, the reliances
+//! (name, version, value CID: version 0 is "no fact") — and the host turns that into one conditioned
+//! write (each base version still the latest, each reliance still holding; else nothing is written
+//! and the method is run again from a fresh read). It keeps nothing between calls: the same reads
+//! give the same answer. The facts are facts.zig's: transactions, headers and BUMPs are blocks; a
+//! fact names one by its CID, or the zero hash.
 //!
 //! THE METHODS
-//!   headers   a run of headers (or block 0 of an empty chain): header facts and the tip, the blocks;
-//!             what the follow-on owes (the roots replaced and taken); decided from memory alone
-//!   follow    the follow-on of a header write: back (mined where our chain no longer proves it →
-//!             pending, reorged) for the replaced roots, forward (proven, not yet mined → mined) for
-//!             the taken ones
-//!   proof     a merkle path for a held transaction: its nodes, proof and proven facts per covered
-//!             leaf, and when the root is our header's, mined and the cascade
+//!   headers   a run of headers (or block 0 of an empty chain): the header facts and the tip, the
+//!             blocks; the proofs under the roots our best chain no longer has stated stale (their
+//!             `chain/proof/tx/<txid>` and the spends they proved restated with the zero hash), and
+//!             the proofs already recorded under the roots it took stated (`prove`)
+//!   proof     a merkle path for a held transaction: its BUMP record and nodes, and for every held
+//!             transaction it covers `chain/proof/root/<root>/<txid>` (a path is true under its own
+//!             root); when that root is our best chain's at its height, those proven (`prove`). From
+//!             a check (a follower's proof route) it passes only a proof on our best chain
+//!   header    80 bytes: passed with its height when the header is our best chain's; nothing written
 //!   pointerOf a BEEF object (record.zig) proven against the chain, and its stored form (the one shape:
 //!             record.storedOf, the same blocks the BEEF type made where it entered); nothing written
-//!   record    the recording of the pointer record pointerOf stored: the chain part (fresh transactions,
-//!             spends, outputs, proofs, statuses, the cascade)
-//!   reject    the rejection (`kernel.reject`, the chain instance's): refused when the transaction is
-//!             not held or is proven, else its recording
-//!   checkBeef one BEEF object whole (the host's `chain.check`): the check and its recording from the same
-//!             reads — the pass and the part — and the subject's status after it
-//!   statusOf  a followed transaction's status as held, with the proof behind its word where it has
-//!             one (the host's status deliveries)
+//!   record    the recording of the pointer record pointerOf stored: the fresh transactions' blocks
+//!             and the proofs it carries
+//!   checkBeef one BEEF object whole (the host's chain check): the check and its recording from the
+//!             same reads — the pass and the part
+//!   bump      a transaction proven on our best chain: its BUMP's bytes (the host's proof message)
+//!   spendBeef an output's proven spender: its Atomic BEEF with its BUMP (the host's spend message)
 //!
-//! Every root compared with our header is a reliance on that height's header fact; every status fact a
-//! decision read is a reliance (a write over it, or a fact a decision stood on, refuses the part when
-//! it changed since). Reads by prefix are not conditions.
+//! PROVEN (`prove`): `chain/proof/tx/<txid>` names the BUMP record, and `chain/spend/<txid>.<vout>`
+//! the transaction for each output it spends. A BEEF may spend an output an unproven transaction
+//! held here spends too (both are recorded; the proof decides); it may not spend one whose spender is
+//! proven on our best chain (ERR_SPENT), nor one another of its own transactions spends
+//! (ERR_CONFLICT).
+//!
+//! Every root compared with our header is a reliance on that height's header fact; every fact a
+//! writing method reads is a reliance (a write over it, or a fact a decision stood on, refuses the
+//! part when it changed since). Reads by prefix are not conditions.
 const std = @import("std");
 const bsvz = @import("bsvz");
 const cbor = @import("cbor.zig");
@@ -48,7 +56,7 @@ const Reader = read.Reader;
 const MerklePath = merkle.MerklePath;
 
 /// A fact write: a new version of `name` over `base` (the latest version read: 0 none; `was` its
-/// record CID), its record `cid`. Several writes of one name in a part follow each other.
+/// value), its value `cid`. Several writes of one name in a part follow each other.
 pub const Write = struct { name: []const u8, base: u64, was: ?[]const u8, cid: []const u8 };
 /// A reliance: the fact `name` is still at `version` (0: no fact) holding `cid`.
 pub const Reliance = struct { name: []const u8, version: u64, cid: ?[]const u8 };
@@ -61,7 +69,7 @@ pub const Part = struct {
     blocks: []const Block = &.{},
 };
 
-/// A refusal: the HTTP status, the code (the old chain app's), why.
+/// A refusal: the HTTP status, the code, why.
 pub const Refusal = record.Refusal;
 
 // ---------------------------------------------------------------- the in-call view
@@ -79,18 +87,17 @@ const FactState = struct {
 const View = struct {
     a: Allocator,
     r: Reader,
-    /// Every status fact read is relied on (every writing method).
-    rely_tx: bool,
+    /// Every fact read is relied on (a writing method).
+    rely_all: bool,
     states: std.StringHashMapUnmanaged(*FactState) = .empty,
     headers: std.AutoHashMapUnmanaged(u32, ?read.HeaderAt) = .empty,
     writes: std.ArrayList(Write) = .empty,
     relied: std.ArrayList(Reliance) = .empty,
     blocks: std.ArrayList(Block) = .empty,
     held_blocks: std.StringHashMapUnmanaged([]const u8) = .empty,
-    changed: std.ArrayList([32]u8) = .empty,
 
-    fn init(a: Allocator, r: Reader, rely_tx: bool) View {
-        return .{ .a = a, .r = r, .rely_tx = rely_tx };
+    fn init(a: Allocator, r: Reader, rely_all: bool) View {
+        return .{ .a = a, .r = r, .rely_all = rely_all };
     }
 
     fn state(v: *View, name: []const u8) !*FactState {
@@ -103,15 +110,17 @@ const View = struct {
     }
 
     /// The fact's state taken from an answer the caller read itself (a header fact or the tip, from
-    /// memory): its version and record CID.
+    /// memory): its version and value.
     fn seed(v: *View, name: []const u8, version: u64, cid: ?[]const u8) !void {
         if (v.states.contains(name)) return;
         const f = try v.a.create(FactState);
         f.* = .{ .base = version, .base_cid = cid };
+        if (cid) |c| f.latest = .{ .name = try v.a.dupe(u8, name), .version = version, .cid = c };
         try v.states.put(v.a, try v.a.dupe(u8, name), f);
     }
 
     fn latest(v: *View, name: []const u8) !?read.Fact {
+        if (v.rely_all) return v.rely(name);
         return (try v.state(name)).latest;
     }
 
@@ -150,7 +159,7 @@ const View = struct {
         if (v.headers.get(height)) |h| return h;
         const h = try v.r.header(v.a, height);
         try v.headers.put(v.a, height, h);
-        const name = try facts.headerName(v.a, height);
+        const name = try facts.headerHeightName(v.a, height);
         try v.seed(name, if (h) |x| x.version else 0, if (h) |x| x.cid else null);
         _ = try v.rely(name);
         return h;
@@ -169,34 +178,39 @@ const View = struct {
         return v.r.get(v.a, cid);
     }
 
-    /// A new version of the fact, unless its latest says the same: → whether written.
-    fn emit(v: *View, name: []const u8, fields: []const Entry) !bool {
+    /// A new version of the fact naming `cid`, unless its latest names it already (or it has none and
+    /// `cid` is a zero hash: nothing to say is stale): → whether written.
+    fn emit(v: *View, name: []const u8, cid: []const u8) !bool {
         const f = try v.state(name);
+        if (f.latest) |l| {
+            if (std.mem.eql(u8, l.cid, cid)) return false;
+        } else if (facts.isZero(cid)) return false;
         const owned = try v.a.dupe(u8, name);
-        const rec = try facts.record(v.a, owned, fields);
-        if (f.latest) |l| if (facts.same(l.record, rec)) return false;
-        const bytes = try cbor.encode(v.a, rec);
-        const cid = try v.a.dupe(u8, &cbor.cidOf(bytes));
+        const c = try v.a.dupe(u8, cid);
         const base = f.base + f.wrote;
         const was = if (f.wrote == 0) f.base_cid else f.latest.?.cid;
-        try v.writes.append(v.a, .{ .name = owned, .base = base, .was = was, .cid = cid });
-        try v.putBlock(cid, bytes);
+        try v.writes.append(v.a, .{ .name = owned, .base = base, .was = was, .cid = c });
         f.wrote += 1;
         f.pinned = true;
-        f.latest = .{ .name = owned, .version = base + 1, .cid = cid, .record = rec };
+        f.latest = .{ .name = owned, .version = base + 1, .cid = c };
         return true;
     }
 
+    /// Whether this view wrote the fact.
+    fn wrote(v: *View, name: []const u8) bool {
+        return if (v.states.get(name)) |f| f.wrote > 0 else false;
+    }
+
     /// The part. A fact read and then written is conditioned by its write alone (its base version
-    /// still holding what was read; its next version absent or this very record): the same part made
-    /// twice from one snapshot — the same transaction from two instances — lands twice as one record.
+    /// still holding what was read; its next version absent or this very value): the same part made
+    /// twice from one snapshot — the same transaction from two instances — lands twice as one value.
     fn part(v: *View) !Part {
         var relied: std.ArrayList(Reliance) = .empty;
         for (v.relied.items) |r| if (v.states.get(r.name).?.wrote == 0) try relied.append(v.a, r);
         return .{ .writes = v.writes.items, .relied = relied.items, .blocks = v.blocks.items };
     }
 
-    /// The view as a reader: the read rules (read.zig) over it, its own writes visible, a status fact
+    /// The view as a reader: the read rules (read.zig) over it, its own writes visible, every fact
     /// read relied on when the method writes.
     fn reader(v: *View) Reader {
         return .{ .ptr = v, .vt = &vtable };
@@ -209,6 +223,12 @@ const View = struct {
                 return v.header(height);
             }
         }.f,
+        .height = struct {
+            fn f(ptr: *anyopaque, a: Allocator, hash: [32]u8) anyerror!?u32 {
+                const v: *View = @ptrCast(@alignCast(ptr));
+                return v.r.heightOf(a, hash);
+            }
+        }.f,
         .tip = struct {
             fn f(ptr: *anyopaque, a: Allocator) anyerror!?read.Tip {
                 const v: *View = @ptrCast(@alignCast(ptr));
@@ -218,7 +238,6 @@ const View = struct {
         .latest = struct {
             fn f(ptr: *anyopaque, _: Allocator, name: []const u8) anyerror!?read.Fact {
                 const v: *View = @ptrCast(@alignCast(ptr));
-                if (v.rely_tx and std.mem.startsWith(u8, name, facts.tx_prefix)) return v.rely(name);
                 return v.latest(name);
             }
         }.f,
@@ -243,10 +262,10 @@ const View = struct {
     };
 };
 
-// ---------------------------------------------------------------- the status rules
+// ---------------------------------------------------------------- proven, and stale
 
-fn link(a: Allocator, txid: [32]u8) !Value {
-    return facts.txLink(a, txid);
+fn held(v: *View, txid: [32]u8) !bool {
+    return (try v.get(&store.hashCid(.tx, txid))) != null;
 }
 
 fn txOf(v: *View, txid: [32]u8) !bsvz.transaction.Transaction {
@@ -254,230 +273,83 @@ fn txOf(v: *View, txid: [32]u8) !bsvz.transaction.Transaction {
     return bsvz.transaction.Transaction.parse(v.a, raw);
 }
 
-fn held(v: *View, txid: [32]u8) !bool {
-    return (try read.txFact(v.reader(), v.a, txid)) != null;
+/// Whether an input spends the null outpoint (a coinbase's): it spends no output.
+fn isNullOutpoint(txid: [32]u8, vout: u32) bool {
+    return vout == 0xffffffff and std.mem.allEqual(u8, &txid, 0);
 }
 
-/// A status, when it changes. A change restates its inputs' output facts and is reexamined in its
-/// held spenders (`settle`). A status fact saying pending is what asks for its broadcast: the
-/// broadcaster reads it from the fact (plan-host-events.md section 9); the part lists no hand-off.
-fn say(v: *View, txid: [32]u8, fields: []const Entry) !void {
-    const name = try facts.txName(v.a, txid);
-    if (!try v.emit(name, fields)) return;
-    try v.changed.append(v.a, txid);
-    try restateOutputs(v, txid);
+/// The root a BUMP record (by CID) names.
+fn recordRoot(v: *View, cid: []const u8) ![32]u8 {
+    const rec = try cbor.decode(v.a, (try v.get(cid)) orelse return error.BadRecord);
+    return store.bitcoinHash(rec.getCid("root") orelse return error.BadRecord) orelse error.BadRecord;
 }
 
-/// Each output a held transaction spends, as it now stands: spent by its live spender (a proven one
-/// first, else one not dead), else rolled back naming this one.
-fn restateOutputs(v: *View, txid: [32]u8) !void {
-    const rd = v.reader();
-    const tx = try txOf(v, txid);
-    for (tx.inputs) |in| {
+/// A held transaction PROVEN on our best chain under `root` by the BUMP record `rec`:
+/// `chain/proof/tx/<txid>` names it (unless it names a record under that root already), and
+/// `chain/spend/<src>.<vout>` names the transaction for each output it spends.
+fn prove(v: *View, txid: [32]u8, root: [32]u8, rec: []const u8) !void {
+    const name = try facts.proofTxName(v.a, txid);
+    const same = if (try v.latest(name)) |l| !facts.isZero(l.cid) and std.mem.eql(u8, &(try recordRoot(v, l.cid)), &root) else false;
+    if (!same) _ = try v.emit(name, rec);
+    const me = store.hashCid(.tx, txid);
+    for ((try txOf(v, txid)).inputs) |in| {
         const src = in.previous_outpoint.txid.bytes;
         const vout = in.previous_outpoint.index;
-        var live: ?[32]u8 = null;
-        for (try read.spenders(rd, v.a, src, vout)) |o| {
-            switch (try read.status(rd, v.a, o)) {
-                .proven => {
-                    live = o;
-                    break;
-                },
-                .unproven => if (live == null) {
-                    live = o;
-                },
-                else => {},
-            }
-        }
-        const fields: []const Entry = if (live) |l|
-            &.{ .{ .key = "state", .value = .{ .text = "spent" } }, .{ .key = "spentBy", .value = try link(v.a, l) } }
-        else
-            &.{ .{ .key = "state", .value = .{ .text = "rolledBack" } }, .{ .key = "spentBy", .value = try link(v.a, txid) } };
-        _ = try v.emit(try facts.outputName(v.a, src, vout), try v.a.dupe(Entry, fields));
+        if (isNullOutpoint(src, vout)) continue;
+        _ = try v.emit(try facts.spendName(v.a, src, vout), &me);
     }
 }
 
-/// The record CID of a proven transaction's proof fact on our best chain.
-fn proofRecord(v: *View, txid: [32]u8, p: read.Proven) ![]const u8 {
-    const f = (try v.latest(try facts.proofName(v.a, p.root, txid))) orelse return error.BadRecord;
-    return f.cid;
-}
-
-/// A held transaction proven on our best chain at `p`: mined, and every other held spender of one of
-/// its outputs' sources is lost to it.
-fn mine(v: *View, txid: [32]u8, p: read.Proven) !void {
-    const h = (try v.header(p.height)) orelse return error.BadRecord;
-    const proof_cid = try proofRecord(v, txid, p);
-    try say(v, txid, try v.a.dupe(Entry, &.{
-        .{ .key = "status", .value = .{ .text = "mined" } },
-        .{ .key = "height", .value = .{ .uint = p.height } },
-        .{ .key = "header", .value = .{ .cid = h.cid } },
-        .{ .key = "proof", .value = .{ .cid = proof_cid } },
-    }));
-    const tx = try txOf(v, txid);
-    for (tx.inputs) |in| {
-        for (try read.spenders(v.reader(), v.a, in.previous_outpoint.txid.bytes, in.previous_outpoint.index)) |o| {
-            if (std.mem.eql(u8, &o, &txid)) continue;
-            _ = try rejectBy(v, o, .{ .lost = .{ .by = txid, .proof = proof_cid } });
-        }
+/// A transaction proven under `root`, a root our best chain no longer has: its `chain/proof/tx/<txid>`
+/// (when it names a record under that root) and each spend fact naming it restated with the zero hash
+/// — except a fact this view has written already (proven again under a root it took).
+fn unprove(v: *View, txid: [32]u8, root: [32]u8) !void {
+    const name = try facts.proofTxName(v.a, txid);
+    if (v.wrote(name)) return;
+    const l = (try v.latest(name)) orelse return;
+    if (facts.isZero(l.cid) or !std.mem.eql(u8, &(try recordRoot(v, l.cid)), &root)) return;
+    _ = try v.emit(name, facts.zero(.dag_cbor));
+    const me = store.hashCid(.tx, txid);
+    for ((try txOf(v, txid)).inputs) |in| {
+        const src = in.previous_outpoint.txid.bytes;
+        const vout = in.previous_outpoint.index;
+        if (isNullOutpoint(src, vout)) continue;
+        const sn = try facts.spendName(v.a, src, vout);
+        if (v.wrote(sn)) continue;
+        const sl = (try v.latest(sn)) orelse continue;
+        if (std.mem.eql(u8, sl.cid, &me)) _ = try v.emit(sn, facts.zero(.tx));
     }
 }
 
-/// A dead word: lost to a proven spend, rejected by a signed statement, or the cascade of a dead input.
-const Word = union(enum) {
-    lost: struct { by: [32]u8, proof: []const u8 },
-    rejected: struct { reason: []const u8, statement: []const u8 },
-    cascade: Cascade,
-};
+/// What a merkle path recording came to: its root and height, its BUMP record's CID, and whether the
+/// root is our best chain's at its height.
+const Recorded = struct { root: [32]u8, height: u32, cid: []const u8, best: bool };
 
-const Cascade = struct { word: []const u8, root: [32]u8, cause: []const u8 };
-
-fn fieldsOf(a: Allocator, w: Word) ![]const Entry {
-    return switch (w) {
-        .lost => |l| try a.dupe(Entry, &.{
-            .{ .key = "status", .value = .{ .text = "lost" } },
-            .{ .key = "by", .value = try link(a, l.by) },
-            .{ .key = "proof", .value = .{ .cid = l.proof } },
-        }),
-        .rejected => |r| try a.dupe(Entry, &.{
-            .{ .key = "status", .value = .{ .text = "rejected" } },
-            .{ .key = "reason", .value = .{ .text = r.reason } },
-            .{ .key = "statement", .value = .{ .cid = r.statement } },
-        }),
-        .cascade => |c| try a.dupe(Entry, &.{
-            .{ .key = "status", .value = .{ .text = c.word } },
-            .{ .key = "reason", .value = .{ .text = "input" } },
-            .{ .key = "root", .value = try link(a, c.root) },
-            .{ .key = "cause", .value = .{ .cid = c.cause } },
-        }),
-    };
-}
-
-/// A held unproven transaction made dead (only it: its spenders follow in `settle`), unless one of its
-/// descendants is proven. → whether it was.
-fn rejectBy(v: *View, txid: [32]u8, w: Word) !bool {
-    if ((try read.status(v.reader(), v.a, txid)) != .unproven) return false;
-    if (try hasProvenDescendant(v, txid)) return false;
-    try say(v, txid, try fieldsOf(v.a, w));
-    return true;
-}
-
-/// The held transactions spending any output of `txid`.
-fn heldSpendersOfTx(v: *View, txid: [32]u8) ![][32]u8 {
-    var out: std.ArrayList([32]u8) = .empty;
-    for (try read.spendersOfTx(v.reader(), v.a, txid)) |o| if (try held(v, o)) try out.append(v.a, o);
-    return out.items;
-}
-
-fn hasProvenDescendant(v: *View, txid: [32]u8) !bool {
-    var seen: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
-    try seen.put(v.a, txid, {});
-    var q: std.ArrayList([32]u8) = .empty;
-    try q.append(v.a, txid);
-    var i: usize = 0;
-    while (i < q.items.len) : (i += 1) {
-        for (try heldSpendersOfTx(v, q.items[i])) |o| {
-            if ((try seen.getOrPut(v.a, o)).found_existing) continue;
-            if ((try read.provenAt(v.reader(), v.a, o)) != null) return true;
-            try q.append(v.a, o);
-        }
-    }
-    return false;
-}
-
-/// The cascade a dead parent gives `txid`: the parent's word, the root (a cascading parent's own root),
-/// the parent's status record; null when no held parent is dead.
-fn deadParent(v: *View, txid: [32]u8) !?Cascade {
-    const rd = v.reader();
-    const tx = try txOf(v, txid);
-    for (tx.inputs) |in| {
-        const p = in.previous_outpoint.txid.bytes;
-        if ((try read.status(rd, v.a, p)) != .dead) continue;
-        const last = (try read.txFact(rd, v.a, p)).?;
-        const word = last.record.getText("status").?;
-        const root = if (std.mem.eql(u8, last.record.getText("reason") orelse "", "input"))
-            facts.txOfLink(last.record.get("root")) orelse return error.BadRecord
-        else
-            p;
-        return .{ .word = word, .root = root, .cause = last.cid };
-    }
-    return null;
-}
-
-/// The proven held transaction that spends an output `txid` spends, or null.
-fn conflictOf(v: *View, txid: [32]u8) !?[32]u8 {
-    const rd = v.reader();
-    const tx = try txOf(v, txid);
-    for (tx.inputs) |in| {
-        for (try read.spenders(rd, v.a, in.previous_outpoint.txid.bytes, in.previous_outpoint.index)) |o| {
-            if (std.mem.eql(u8, &o, &txid)) continue;
-            if ((try read.status(rd, v.a, o)) == .proven) return o;
-        }
-    }
-    return null;
-}
-
-/// A held transaction re-derived from its parents' facts: a parent dead → the cascade (unless a
-/// descendant is proven); no parent dead and its death was a cascade, or a descendant is proven →
-/// looked at again (`revive`).
-fn reexamine(v: *View, txid: [32]u8) !void {
-    if (!try held(v, txid)) return;
-    const st = try read.status(v.reader(), v.a, txid);
-    if (st == .proven) return;
-    const dead = st == .dead;
-    if (dead and try hasProvenDescendant(v, txid)) return revive(v, txid);
-    if (try deadParent(v, txid)) |c| {
-        if (dead) return;
-        _ = try rejectBy(v, txid, .{ .cascade = c });
-        return;
-    }
-    if (!dead) return;
-    const last = (try read.txFact(v.reader(), v.a, txid)).?;
-    if (!std.mem.eql(u8, last.record.getText("reason") orelse "", "input")) return;
-    return revive(v, txid);
-}
-
-/// A death that no longer holds lifted: a proven spend of the same output makes it lost (unless a
-/// descendant is proven), else pending (its broadcast asked for again by the status fact).
-fn revive(v: *View, txid: [32]u8) !void {
-    if (try conflictOf(v, txid)) |w| {
-        if (!try hasProvenDescendant(v, txid)) {
-            const p = (try read.provenAt(v.reader(), v.a, w)).?;
-            return say(v, txid, try fieldsOf(v.a, .{ .lost = .{ .by = w, .proof = try proofRecord(v, w, p) } }));
-        }
-    }
-    try say(v, txid, try v.a.dupe(Entry, &.{.{ .key = "status", .value = .{ .text = "pending" } }}));
-}
-
-/// Every held spender of a transaction whose status changed, reexamined, until nothing more changes.
-fn settle(v: *View) !void {
-    var i: usize = 0;
-    while (i < v.changed.items.len) : (i += 1) {
-        if (i > 1 << 20) return error.NoSettle;
-        for (try heldSpendersOfTx(v, v.changed.items[i])) |o| try reexamine(v, o);
-    }
-}
-
-/// A merkle path proving `txid`: its nodes; every transaction it covers (held or not) recorded under
-/// its root — `proof/<root>/<leaf>` {offset, depth, root} and `proven/<leaf>/<root>` {height}; when our
-/// best chain's header at the path's height has that root, every held leaf mined.
-fn putProof(v: *View, txid: [32]u8, mp: MerklePath) !void {
+/// A merkle path proving `txid` (held): its BUMP record and the nodes it reveals; for every held
+/// transaction it covers, `chain/proof/root/<root>/<txid>` (one already recorded under that root
+/// stays); when the root is our best chain's header's at its height, each of them proven (`prove`).
+/// error.BadProof: malformed, conflicting, or not covering `txid`.
+fn putProof(v: *View, txid: [32]u8, mp: MerklePath) !Recorded {
     const rev = merkle.reveal(v.a, mp) catch |e| return if (e == error.OutOfMemory) e else error.BadProof;
     const cov = try merkle.covered(v.a, rev, mp.path.len);
     var has = false;
     for (cov) |c| has = has or std.mem.eql(u8, &c.txid, &txid);
     if (!has) return error.BadProof;
+    const rec_bytes = try cbor.encode(v.a, try record.bumpRecord(v.a, mp, rev.root));
+    const cid = try v.a.dupe(u8, &cbor.cidOf(rec_bytes));
+    try v.putBlock(cid, rec_bytes);
     for (rev.nodes) |n| try v.putBlock(try v.a.dupe(u8, &merkle.nodeCid(n.hash)), try v.a.dupe(u8, &n.bytes));
+    const best = if (try v.header(mp.block_height)) |ours| if (ours.header) |x| std.mem.eql(u8, &x.root, &rev.root) else false else false;
     for (cov) |c| {
-        _ = try v.emit(try facts.proofName(v.a, rev.root, c.txid), try proofFields(v.a, c.offset, mp.path.len, rev.root));
-        _ = try v.emit(try facts.provenName(v.a, c.txid, rev.root), try v.a.dupe(Entry, &.{
-            .{ .key = "height", .value = .{ .uint = mp.block_height } },
-        }));
+        if (!try held(v, c.txid)) continue;
+        const name = try facts.proofRootName(v.a, rev.root, c.txid);
+        const rec = if (try v.latest(name)) |l| l.cid else blk: {
+            _ = try v.emit(name, cid);
+            break :blk cid;
+        };
+        if (best) try prove(v, c.txid, rev.root, rec);
     }
-    const ours = (try v.header(mp.block_height)) orelse return;
-    const x = ours.header orelse return;
-    if (!std.mem.eql(u8, &x.root, &rev.root)) return;
-    for (cov) |c| if (try held(v, c.txid)) try mine(v, c.txid, .{ .height = mp.block_height, .root = rev.root });
+    return .{ .root = rev.root, .height = mp.block_height, .cid = cid, .best = best };
 }
 
 // ---------------------------------------------------------------- headers
@@ -492,12 +364,8 @@ pub const HeadersArgs = struct {
 
 pub const HeadersResult = struct { added: u32 = 0, replaced: u32 = 0, known: u32 = 0, ignored: u32 = 0, tip: u32 = 0 };
 
-/// A root at a height (what the follow-on owes).
+/// A root at a height.
 pub const RootAt = struct { height: u32, root: [32]u8 };
-
-/// The follow-on a header write owes: the roots of the headers our best chain no longer has, and of
-/// the headers it took.
-pub const Owed = struct { replaced: []const RootAt = &.{}, taken: []const RootAt = &.{} };
 
 /// A header taken, as memory holds it.
 pub const Taken = struct { height: u32, hash: [32]u8, root: [32]u8, time: u32, bits: u32 };
@@ -505,44 +373,34 @@ pub const Taken = struct { height: u32, hash: [32]u8, root: [32]u8, time: u32, b
 pub const Failure = struct { code: []const u8, reason: []const u8 };
 
 pub const HeadersOut = union(enum) {
-    ok: struct { result: HeadersResult, part: Part, owed: Owed, headers: []const Taken },
+    ok: struct { result: HeadersResult, part: Part, headers: []const Taken },
     err: Failure,
 };
 
-/// A proof fact's fields (`chain/proof/<root>/<txid>`, facts.zig): the leaf's offset, the tree's
-/// depth (the BUMP's levels), the root node's link. Public so a reader rebuilds the very record the
-/// chain keeps (`facts.record` over these): the kernel's check of a status's proof links
-/// (plan-ka-beef-boundary S3).
-pub fn proofFields(a: Allocator, offset: u64, depth: u64, root: [32]u8) ![]const Entry {
-    return a.dupe(Entry, &.{
-        .{ .key = "offset", .value = .{ .uint = offset } },
-        .{ .key = "depth", .value = .{ .uint = depth } },
-        .{ .key = "root", .value = .{ .cid = try a.dupe(u8, &merkle.nodeCid(root)) } },
-    });
+/// A header taken: its block, and `chain/header/hash/<hash>`, `chain/header/root/<root>` and
+/// `chain/header/height/<height>` naming it.
+fn putHeader(v: *View, height: u32, raw: *const [hdr.size]u8, root: [32]u8) !void {
+    const hash = hdr.hash(raw);
+    const cid = try v.a.dupe(u8, &store.hashCid(.block, hash));
+    try v.putBlock(cid, try v.a.dupe(u8, raw));
+    _ = try v.emit(try facts.headerHashName(v.a, hash), cid);
+    _ = try v.emit(try facts.headerRootName(v.a, root), cid);
+    _ = try v.emit(try facts.headerHeightName(v.a, height), cid);
 }
 
-/// A header fact's fields (`chain/header/<height>`, facts.zig): its height, hash (hex, display
-/// order), the header's `bitcoin-block` link and the root node's. Public for the same reader as
-/// proofFields.
-pub fn headerFields(a: Allocator, height: u32, hash: [32]u8, root: [32]u8) ![]const Entry {
-    return a.dupe(Entry, &.{
-        .{ .key = "height", .value = .{ .uint = height } },
-        .{ .key = "hash", .value = .{ .text = try a.dupe(u8, &hdr.toHex(hash)) } },
-        .{ .key = "header", .value = .{ .cid = try a.dupe(u8, &store.hashCid(.block, hash)) } },
-        .{ .key = "root", .value = .{ .cid = try a.dupe(u8, &merkle.nodeCid(root)) } },
-    });
+/// The tip: its record put, `chain/tip` naming it.
+fn putTip(v: *View, height: u32, hash: [32]u8) !void {
+    const bytes = try cbor.encode(v.a, try facts.tipRecord(v.a, height, hash));
+    const cid = try v.a.dupe(u8, &cbor.cidOf(bytes));
+    try v.putBlock(cid, bytes);
+    _ = try v.emit(facts.tip_name, cid);
 }
 
-fn tipFields(a: Allocator, height: u32, hash: [32]u8) ![]const Entry {
-    return a.dupe(Entry, &.{
-        .{ .key = "height", .value = .{ .uint = height } },
-        .{ .key = "hash", .value = .{ .text = try a.dupe(u8, &hdr.toHex(hash)) } },
-    });
-}
-
-/// A run of raw headers, parents first, stated as facts: each header taken, "no header" above a
-/// shorter branch's tip, then the tip. Decided from memory alone (`header(h)`, `tip()`); only header
-/// facts and the tip are written. An empty chain takes block 0 first (`network` names it).
+/// A run of raw headers, parents first, stated as facts: each header taken, the zero hash above a
+/// shorter branch's tip, then the tip. Which headers are taken is decided from memory alone
+/// (`header(h)`, `tip()`); a run that replaces headers then states the proofs under the roots taken
+/// (each recorded `chain/proof/root/<root>/` proven) and those under the roots replaced stale. An empty
+/// chain takes block 0 first (`network` names it).
 pub fn headers(a: Allocator, r: Reader, args: HeadersArgs) !HeadersOut {
     const tip0 = try r.tip(a);
     const net = if (tip0 == null)
@@ -569,11 +427,10 @@ pub fn headersRule(a: Allocator, r: Reader, args: HeadersArgs, net: chain.Networ
         const g = net.genesis();
         const gh = try hdr.Header.parse(&g);
         const hash = hdr.hash(&g);
-        try v.seed(try facts.headerName(a, 0), 0, null);
+        try v.seed(try facts.headerHeightName(a, 0), 0, null);
         try v.seed(facts.tip_name, 0, null);
-        try v.putBlock(try a.dupe(u8, &store.hashCid(.block, hash)), try a.dupe(u8, &g));
-        _ = try v.emit(try facts.headerName(a, 0), try headerFields(a, 0, hash, gh.merkle_root));
-        _ = try v.emit(facts.tip_name, try tipFields(a, 0, hash));
+        try putHeader(&v, 0, &g, gh.merkle_root);
+        try putTip(&v, 0, hash);
         mem.block0 = .{ .hash = hash, .root = gh.merkle_root, .time = gh.time, .bits = gh.bits };
         try taken_out.append(a, .{ .height = 0, .hash = hash, .root = gh.merkle_root, .time = gh.time, .bits = gh.bits });
         res.added = 1;
@@ -581,11 +438,11 @@ pub fn headersRule(a: Allocator, r: Reader, args: HeadersArgs, net: chain.Networ
     const old_tip: u32 = mem.tipHeight();
     res.tip = old_tip;
     const ok = struct {
-        fn f(rs: HeadersResult, vw: *View, tk: []const Taken, ow: Owed) !HeadersOut {
-            return .{ .ok = .{ .result = rs, .part = try vw.part(), .owed = ow, .headers = tk } };
+        fn f(rs: HeadersResult, vw: *View, tk: []const Taken) !HeadersOut {
+            return .{ .ok = .{ .result = rs, .part = try vw.part(), .headers = tk } };
         }
     }.f;
-    if (args.raws.len == 0) return try ok(res, &v, taken_out.items, .{});
+    if (args.raws.len == 0) return try ok(res, &v, taken_out.items);
     const hs = try a.alloc(hdr.Header, args.raws.len);
     const raws = try a.alloc([hdr.size]u8, args.raws.len);
     for (args.raws, hs, raws, 0..) |raw, *h, *rw, i| {
@@ -605,7 +462,7 @@ pub fn headersRule(a: Allocator, r: Reader, args: HeadersArgs, net: chain.Networ
         res.known += 1;
         first = 1;
         at0 = 1;
-        if (raws.len == 1) return try ok(res, &v, taken_out.items, .{});
+        if (raws.len == 1) return try ok(res, &v, taken_out.items);
     };
     if (first == 0 and args.from == 0) at0 = old_tip + 1;
     if (at0 == 0 or at0 > old_tip + 1) return unconnected;
@@ -617,7 +474,7 @@ pub fn headersRule(a: Allocator, r: Reader, args: HeadersArgs, net: chain.Networ
         if (!std.mem.eql(u8, &have, &hdr.hash(&raws[i]))) break;
         res.known += 1;
     }
-    if (i == raws.len) return try ok(res, &v, taken_out.items, .{});
+    if (i == raws.len) return try ok(res, &v, taken_out.items);
     const start = at0 + @as(u32, @intCast(i - first));
     const run_h = hs[i..];
     const run_r = raws[i..];
@@ -639,17 +496,16 @@ pub fn headersRule(a: Allocator, r: Reader, args: HeadersArgs, net: chain.Networ
     }
     if (new_work <= old_work) {
         res.ignored = @intCast(run_h.len);
-        return try ok(res, &v, taken_out.items, .{});
+        return try ok(res, &v, taken_out.items);
     }
     res.replaced = @intCast(replaced.items.len);
     var taken: std.ArrayList(RootAt) = .empty;
     for (run_h, run_r, 0..) |x, *raw, j| {
         const height = start + @as(u32, @intCast(j));
         const hash = hdr.hash(raw);
-        const name = try facts.headerName(a, height);
+        const name = try facts.headerHeightName(a, height);
         if (try mem.fact(height)) |f| try v.seed(name, f.version, f.cid) else try v.seed(name, 0, null);
-        try v.putBlock(try a.dupe(u8, &store.hashCid(.block, hash)), try a.dupe(u8, raw));
-        _ = try v.emit(name, try headerFields(a, height, hash, x.merkle_root));
+        try putHeader(&v, height, raw, x.merkle_root);
         try taken.append(a, .{ .height = height, .root = x.merkle_root });
         try taken_out.append(a, .{ .height = height, .hash = hash, .root = x.merkle_root, .time = x.time, .bits = x.bits });
     }
@@ -657,13 +513,27 @@ pub fn headersRule(a: Allocator, r: Reader, args: HeadersArgs, net: chain.Networ
     res.tip = start + @as(u32, @intCast(run_h.len)) - 1;
     h = res.tip + 1;
     while (h <= old_tip) : (h += 1) { // a shorter branch: our chain has no header there now
-        const name = try facts.headerName(a, h);
+        const name = try facts.headerHeightName(a, h);
         if (try mem.fact(h)) |f| try v.seed(name, f.version, f.cid) else try v.seed(name, 0, null);
-        _ = try v.emit(name, try a.dupe(Entry, &.{.{ .key = "height", .value = .{ .uint = h } }}));
+        _ = try v.emit(name, facts.zero(.block));
     }
     if (mem.tip) |t| try v.seed(facts.tip_name, t.version, t.cid);
-    _ = try v.emit(facts.tip_name, try tipFields(a, res.tip, hdr.hash(&run_r[run_r.len - 1])));
-    return try ok(res, &v, taken_out.items, .{ .replaced = replaced.items, .taken = taken.items });
+    try putTip(&v, res.tip, hdr.hash(&run_r[run_r.len - 1]));
+    // The proofs already recorded under each root taken: proven; then those under each root replaced
+    // (and not taken again): stale.
+    for (taken.items) |x| for (try v.under(try facts.proofRootPrefix(a, x.root))) |p| {
+        const txid = facts.tailHash(p.name) orelse return error.BadRecord;
+        if (try held(&v, txid)) try prove(&v, txid, x.root, p.cid);
+    };
+    for (replaced.items) |x| {
+        for (taken.items) |t| {
+            if (std.mem.eql(u8, &t.root, &x.root)) break;
+        } else for (try v.under(try facts.proofRootPrefix(a, x.root))) |p| {
+            const txid = facts.tailHash(p.name) orelse return error.BadRecord;
+            if (try held(&v, txid)) try unprove(&v, txid, x.root);
+        }
+    }
+    return try ok(res, &v, taken_out.items);
 }
 
 /// Memory as the header method reads it: `header(h)` and `tip()`, plus block 0 when this call takes it.
@@ -700,60 +570,6 @@ const Memory = struct {
     }
 };
 
-// ---------------------------------------------------------------- the follow-on
-
-/// What header writes that have landed mean for the transactions: each transaction proven under a
-/// replaced header's root goes back when our chain no longer proves it where it was mined; then each
-/// held transaction proven under a taken header's root is mined. Its prefix reads are not conditions:
-/// every write that marks a transaction mined relies on its header's fact.
-pub fn follow(a: Allocator, r: Reader, owed: Owed) !Part {
-    var v = View.init(a, r, true);
-    for (owed.replaced) |x| for (try v.under(try facts.proofPrefix(a, x.root))) |p| try back(&v, facts.tailHash(p.name) orelse return error.BadRecord);
-    for (owed.taken) |x| for (try v.under(try facts.proofPrefix(a, x.root))) |p| try forward(&v, facts.tailHash(p.name) orelse return error.BadRecord);
-    try settle(&v);
-    return try v.part();
-}
-
-/// A held transaction mined at a height where our best chain no longer proves it: pending, reorged,
-/// linking the header fact now at that height (its broadcast asked for again by the status fact).
-fn back(v: *View, txid: [32]u8) !void {
-    const last = (try read.txFact(v.reader(), v.a, txid)) orelse return;
-    if (!std.mem.eql(u8, last.record.getText("status") orelse "", "mined")) return;
-    const h = std.math.cast(u32, last.record.getUint("height") orelse return error.BadRecord) orelse return error.BadRecord;
-    if (try read.provenAt(v.reader(), v.a, txid)) |p| if (p.height == h) return;
-    var fields: std.ArrayList(Entry) = .empty;
-    try fields.appendSlice(v.a, &.{ .{ .key = "status", .value = .{ .text = "pending" } }, .{ .key = "reason", .value = .{ .text = "reorged" } } });
-    if (try v.header(h)) |now| try fields.append(v.a, .{ .key = "header", .value = .{ .cid = now.cid } });
-    try say(v, txid, fields.items);
-}
-
-/// A held transaction our best chain proves, not yet mined where it proves it: mined there.
-fn forward(v: *View, txid: [32]u8) !void {
-    const last = (try read.txFact(v.reader(), v.a, txid)) orelse return;
-    const p = (try read.provenAt(v.reader(), v.a, txid)) orelse return;
-    if (std.mem.eql(u8, last.record.getText("status") orelse "", "mined") and last.record.getUint("height") == p.height) return;
-    try mine(v, txid, p);
-}
-
-// ---------------------------------------------------------------- a proof
-
-pub const PartOut = union(enum) { ok: Part, refused: Refusal };
-
-/// A merkle path (BRC-74 bytes) for a held transaction, recorded under its own root (whatever our
-/// headers say: a path is true under its own root); mined, with the cascade, when that root is our
-/// header's at its height.
-pub fn proof(a: Allocator, r: Reader, txid: [32]u8, path: []const u8) !PartOut {
-    var v = View.init(a, r, true);
-    if (!try held(&v, txid)) return .{ .refused = .{ .status = 404, .code = "ERR_PROOF", .reason = try std.fmt.allocPrint(a, "UnknownTransaction: {s} is not held here", .{&hdr.toHex(txid)}) } };
-    const bad: PartOut = .{ .refused = .{ .status = 422, .code = "ERR_PROOF", .reason = "BadProof: the path is malformed, conflicting, or does not cover the transaction" } };
-    var cur: usize = 0;
-    const mp = MerklePath.parseFromCursor(a, path, &cur) catch |e| return if (e == error.OutOfMemory) e else bad;
-    if (cur != path.len) return bad;
-    putProof(&v, txid, mp) catch |e| return if (e == error.BadProof) bad else e;
-    try settle(&v);
-    return .{ .ok = try v.part() };
-}
-
 // ---------------------------------------------------------------- the transaction check (a BEEF's bytes)
 
 /// `pointerOf`'s refusal of a value that is not a BEEF object (record.zig).
@@ -774,11 +590,10 @@ fn refuse(a: Allocator, status: u16, code: []const u8, comptime f: []const u8, a
 /// yet, refused), and its stored form (record.storedOf: the same shape the BEEF type stored where it
 /// entered, so the same blocks). Nothing is written. The check: the object a BEEF (record.parseObject;
 /// else NOT_A_BEEF_OBJECT); every BUMP's root our header's at its height; every transaction no BUMP
-/// proves spends only transactions before it in the BEEF or held here and not dead, its scripts
-/// verified under the node's word for each input; a txid-only entry only for a transaction held and
-/// not dead (spv.zig); no carried transaction relies on a dead held one; no output a new unproven
-/// transaction spends is spent by another live transaction (ERR_SPENT), nor by another of this BEEF
-/// (ERR_CONFLICT).
+/// proves spends only transactions before it in the BEEF or held here, its scripts
+/// verified under the node's word for each input; a txid-only entry only for a transaction held
+/// (spv.zig); no output a new unproven transaction spends is spent by a transaction proven on our best
+/// chain (ERR_SPENT), nor by another of this BEEF (ERR_CONFLICT).
 pub fn pointerOf(a: Allocator, r: Reader, obj: Value) !Pointed {
     const b = record.parseObject(a, obj) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -801,7 +616,7 @@ pub fn pointerOf(a: Allocator, r: Reader, obj: Value) !Pointed {
         }
         fn knownRaw(ptr: *anyopaque, al: Allocator, txid: [32]u8) anyerror!?[]const u8 {
             const c: *@This() = @ptrCast(@alignCast(ptr));
-            if (!try read.heldLive(c.v.reader(), al, txid)) return null;
+            _ = al;
             return c.v.get(&store.hashCid(.tx, txid));
         }
         fn coinHeight(ptr: *anyopaque, txid: [32]u8) anyerror!?u32 {
@@ -829,8 +644,8 @@ pub fn pointerOf(a: Allocator, r: Reader, obj: Value) !Pointed {
         else => return refuse(a, 400, "ERR_BEEF", "{s}: {s}", .{ @errorName(e), spvWhy(e) }),
     };
 
-    // The carried transactions, which are new here (not held), and what a new unproven one relies on:
-    // a source the BEEF proves, or brings in new, or one held here and not dead.
+    // The carried transactions, which are new here (not held), and what a new unproven one stands on:
+    // a source the BEEF proves, or brings in new, or one held here.
     const fresh = try a.alloc(bool, b.entries.len);
     for (b.entries, fresh) |e, *f| f.* = e.raw != null and !try held(&v, e.txid);
     for (b.entries, fresh, got.proven) |e, f, p| {
@@ -838,12 +653,12 @@ pub fn pointerOf(a: Allocator, r: Reader, obj: Value) !Pointed {
         for (e.tx.?.inputs) |in| {
             const src = in.previous_outpoint.txid.bytes;
             if (b.indexOf(src)) |j| if (got.proven[j] or fresh[j]) continue;
-            if (!try read.heldLive(rd, a, src))
-                return refuse(a, 409, "ERR_HELD", "NotHeld: {s}, the source of an input of {s}, is not held here or is dead", .{ &hdr.toHex(src), &hdr.toHex(e.txid) });
+            if (!try read.held(rd, a, src))
+                return refuse(a, 409, "ERR_HELD", "NotHeld: {s}, the source of an input of {s}, is not held here", .{ &hdr.toHex(src), &hdr.toHex(e.txid) });
         }
     }
-    // Spends: no output a new unproven transaction spends is spent by another live transaction, nor
-    // by another new unproven one of this BEEF.
+    // Spends: no output a new unproven transaction spends is spent by a transaction proven on our best
+    // chain, nor by another new unproven one of this BEEF.
     var claimed: std.AutoHashMapUnmanaged([36]u8, [32]u8) = .empty;
     for (b.entries, fresh, got.proven) |e, f, p| {
         if (!f or p) continue;
@@ -853,7 +668,7 @@ pub fn pointerOf(a: Allocator, r: Reader, obj: Value) !Pointed {
             const g = try claimed.getOrPut(a, store.outpointKey(src, vout));
             if (g.found_existing) return refuse(a, 409, "ERR_CONFLICT", "Conflict: {s} and {s} both spend {s}.{d}", .{ &hdr.toHex(g.value_ptr.*), &hdr.toHex(e.txid), &hdr.toHex(src), vout });
             g.value_ptr.* = e.txid;
-            if (try read.liveSpender(rd, a, src, vout)) |by| if (!std.mem.eql(u8, &by, &e.txid))
+            if (try read.provenSpender(rd, a, src, vout)) |by| if (!std.mem.eql(u8, &by, &e.txid))
                 return refuse(a, 409, "ERR_SPENT", "InputSpent: input {s}.{d} is already spent by {s}", .{ &hdr.toHex(src), vout, &hdr.toHex(by) });
         }
     }
@@ -896,8 +711,8 @@ fn spvWhy(e: anyerror) []const u8 {
         error.UnknownHeader => "a BUMP's height has no header on our chain",
         error.RootMismatch => "a BUMP's merkle root is not our header's at its height",
         error.NotInBump => "a transaction marked with a BUMP is not in it",
-        error.MissingInput => "a transaction no BUMP proves spends an output of a transaction neither before it in the BEEF nor held here (and not dead)",
-        error.UnknownTxidOnly => "a txid-only entry for a transaction not held here (or dead): only a held one may be named by txid alone",
+        error.MissingInput => "a transaction no BUMP proves spends an output of a transaction neither before it in the BEEF nor held here",
+        error.UnknownTxidOnly => "a txid-only entry for a transaction not held here: only a held one may be named by txid alone",
         error.ScriptFailed => "an unlocking script of a transaction no BUMP proves does not verify",
         error.NotParentsFirst => "its transactions spend in a cycle: no order puts parents first",
         error.SpendHeightOutOfRange, error.SpendBeforeGenesis => "the chain's next block is outside the eras the transaction rules cover",
@@ -924,18 +739,18 @@ fn spvWhy(e: anyerror) []const u8 {
 
 // ---------------------------------------------------------------- the recording at an instance's COMMIT
 
-pub const Recorded = union(enum) { ok: struct { part: Part, txid: [32]u8 }, refused: Refusal };
+pub const RecordedBeef = union(enum) { ok: struct { part: Part, txid: [32]u8 }, refused: Refusal };
 
 /// The chain part for the pointer record of the check's stored form (`pointer`, read with the
-/// transactions from that form's blocks), from the chain as it stands now: every transaction it carries that is
-/// not held yet, parents first — its bytes; for each input its spend fact and the output spent by it
-/// (unclaimed, or already claimed by this same transaction), the parent relied on (still held and not
-/// dead); its proof; its status (mined when its proof is our chain's, else pending); the proofs it
-/// carries of held transactions not yet proven; the cascade. The chain's STATE only: no script or proof
-/// work is done again (the check whose pass the instance's READY carries did it).
-pub fn recordBeef(a: Allocator, r: Reader, pointer: []const u8, blocks: read.Blocks) !Recorded {
+/// transactions from that form's blocks), from the chain as it stands now: every transaction it
+/// carries that is not held yet — its block; the proofs it carries of transactions not yet proven on
+/// our best chain (`putProof`: the BUMP record and nodes, the proof facts, the spends they prove). The
+/// spends are checked again over the chain as it stands (ERR_SPENT, ERR_CONFLICT), every fact read
+/// relied on. The chain's STATE only: no script or proof work is done again (the check whose pass the
+/// instance's READY carries did it).
+pub fn recordBeef(a: Allocator, r: Reader, pointer: []const u8, blocks: read.Blocks) !RecordedBeef {
     const no = struct {
-        fn f(al: Allocator, status: u16, code: []const u8, comptime fmt: []const u8, args: anytype) !Recorded {
+        fn f(al: Allocator, status: u16, code: []const u8, comptime fmt: []const u8, args: anytype) !RecordedBeef {
             return .{ .refused = .{ .status = status, .code = code, .reason = try std.fmt.allocPrint(al, fmt, args) } };
         }
     }.f;
@@ -976,8 +791,8 @@ pub fn recordBeef(a: Allocator, r: Reader, pointer: []const u8, blocks: read.Blo
         for (e.tx.?.inputs) |in| {
             const src = in.previous_outpoint.txid.bytes;
             if (b.indexOf(src)) |j| if (proven[j] or fresh[j]) continue;
-            if (!try read.heldLive(rd, a, src))
-                return no(a, 409, "ERR_HELD", "NotHeld: {s}, the source of an input of {s}, is not held here or is dead", .{ &hdr.toHex(src), &hdr.toHex(e.txid) });
+            if (!try read.held(rd, a, src))
+                return no(a, 409, "ERR_HELD", "NotHeld: {s}, the source of an input of {s}, is not held here", .{ &hdr.toHex(src), &hdr.toHex(e.txid) });
         }
     }
     var claimed: std.AutoHashMapUnmanaged([36]u8, [32]u8) = .empty;
@@ -989,31 +804,20 @@ pub fn recordBeef(a: Allocator, r: Reader, pointer: []const u8, blocks: read.Blo
             const g = try claimed.getOrPut(a, store.outpointKey(src, vout));
             if (g.found_existing) return no(a, 409, "ERR_CONFLICT", "Conflict: {s} and {s} both spend {s}.{d}", .{ &hdr.toHex(g.value_ptr.*), &hdr.toHex(e.txid), &hdr.toHex(src), vout });
             g.value_ptr.* = e.txid;
-            if (try read.liveSpender(rd, a, src, vout)) |by| if (!std.mem.eql(u8, &by, &e.txid))
+            if (try read.provenSpender(rd, a, src, vout)) |by| if (!std.mem.eql(u8, &by, &e.txid))
                 return no(a, 409, "ERR_SPENT", "InputSpent: input {s}.{d} is already spent by {s}", .{ &hdr.toHex(src), vout, &hdr.toHex(by) });
         }
     }
 
-    // The new transactions, parents first: bytes, spends, outputs; a held parent relied on.
+    // The new transactions, parents first: their blocks.
     const ord = try beef.order(a, b.entries);
     for (ord) |i| {
         const e = b.entries[i];
         if (!fresh[i]) continue;
         try v.putBlock(try a.dupe(u8, &store.hashCid(.tx, e.txid)), e.raw.?);
-        for (e.tx.?.inputs) |in| {
-            const src = in.previous_outpoint.txid.bytes;
-            const vout = in.previous_outpoint.index;
-            _ = try v.emit(try facts.spendName(a, src, vout, e.txid), &.{});
-            _ = try v.emit(try facts.outputName(a, src, vout), try a.dupe(Entry, &.{
-                .{ .key = "state", .value = .{ .text = "spent" } },
-                .{ .key = "spentBy", .value = try link(a, e.txid) },
-            }));
-            const src_new = if (b.indexOf(src)) |j| proven[j] or fresh[j] else false;
-            if (!proven[i] and !src_new) _ = try v.rely(try facts.txName(a, src));
-        }
     }
-    // Each proof it carries of a transaction we hold no proof of yet (a new one, or a held one: a
-    // proof overrides a rejection), in txid order.
+    // Each proof it carries of a transaction not proven on our best chain yet (a new one, or a held
+    // one), in txid order.
     var ids: std.ArrayList(usize) = .empty;
     for (proven, 0..) |p, i| if (p) try ids.append(a, i);
     std.mem.sort(usize, ids.items, b.entries, struct {
@@ -1024,38 +828,29 @@ pub fn recordBeef(a: Allocator, r: Reader, pointer: []const u8, blocks: read.Blo
     for (ids.items) |i| {
         const e = b.entries[i];
         if ((try read.provenAt(rd, a, e.txid)) != null) continue;
-        putProof(&v, e.txid, try record.bumpOf(a, bumps[proving[i]])) catch |err| switch (err) {
+        _ = putProof(&v, e.txid, try record.bumpOf(a, bumps[proving[i]])) catch |err| switch (err) {
             error.BadProof => return no(a, 400, "ERR_BEEF", "the path of {s} does not prove it", .{&hdr.toHex(e.txid)}),
             else => return err,
         };
     }
-    for (ord) |i| {
-        if (!fresh[i]) continue;
-        const id = b.entries[i].txid;
-        if (try read.provenAt(rd, a, id)) |p| {
-            try mine(&v, id, p);
-        } else try say(&v, id, try a.dupe(Entry, &.{.{ .key = "status", .value = .{ .text = "pending" } }}));
-    }
-    try settle(&v);
     return .{ .ok = .{ .part = try v.part(), .txid = subject } };
 }
 
-// ---------------------------------------------------------------- one BEEF, whole (the host's chain.check)
+// ---------------------------------------------------------------- one BEEF, whole (the host's chain check)
 
-/// What `checkBeef` came to for one BEEF: the check's pass, the WHOLE HALF — the recording of that pass
-/// over the same reads (the writes with their base versions, the reliances, the blocks) — and the
-/// subject's status after it: its `chain/tx/<txid>` version and word.
+/// What `checkBeef` came to for one BEEF: the check's pass and the WHOLE HALF — the recording of that
+/// pass over the same reads (the writes with their base versions, the reliances, the blocks).
 pub const Beefed = union(enum) {
-    pass: struct { pass: Pass, part: Part, version: u64, status: []const u8 },
+    pass: struct { pass: Pass, part: Part },
     refused: Refusal,
 };
 
-/// One BEEF object, the check and its recording in one call (kernel-app section 6: one tool, one
-/// rule, for a route's check and for a step's submit): `pointerOf`, then `recordBeef` over the blocks
-/// of its stored form, from the chain as the same reader stands. Nothing is written: the caller keeps the
-/// part with the call and writes it with the step that carries it (its bases and reliances the
-/// conditions of that write). Run again from a fresh read, the scripts the first run passed are not
-/// run again (the host's validated set, `Reader.validated`).
+/// One BEEF object, the check and its recording in one call (one tool, one rule, for a route's check
+/// and for a step's submit): `pointerOf`, then `recordBeef` over the blocks of its stored form, from
+/// the chain as the same reader stands. Nothing is written: the caller keeps the part with the call and
+/// writes it with the step that carries it (its bases and reliances the conditions of that write). Run
+/// again from a fresh read, the scripts the first run passed are not run again (the host's validated
+/// set, `Reader.validated`).
 pub fn checkBeef(a: Allocator, r: Reader, obj: Value) !Beefed {
     const p = switch (try pointerOf(a, r, obj)) {
         .refused => |x| return .{ .refused = x },
@@ -1075,101 +870,77 @@ pub fn checkBeef(a: Allocator, r: Reader, obj: Value) !Beefed {
         .refused => |x| return .{ .refused = x },
         .ok => |x| x.part,
     };
-    const name = try facts.txName(a, p.txid);
-    var version: u64 = 0;
-    var rec_cid: ?[]const u8 = null;
-    for (part.writes) |w| if (std.mem.eql(u8, w.name, name)) {
-        version = if (rec_cid == null) w.base + 1 else version + 1;
-        rec_cid = w.cid;
-    };
-    var word: ?[]const u8 = null;
-    if (rec_cid) |c| {
-        for (part.blocks) |b| if (std.mem.eql(u8, b.cid, c)) {
-            word = (try cbor.decode(a, b.bytes)).getText("status");
-            break;
-        };
-    } else if (try r.latest(a, name)) |f| {
-        version = f.version;
-        word = f.record.getText("status");
-    }
-    return .{ .pass = .{ .pass = p, .part = part, .version = version, .status = word orelse return error.BadRecord } };
+    return .{ .pass = .{ .pass = p, .part = part } };
 }
 
-// ---------------------------------------------------------------- a followed transaction's status
+// ---------------------------------------------------------------- a proof
 
-/// A followed transaction's status as the chain holds it now, for the instances following it (the
-/// host's status deliveries; kernel-app section 6): dag-cbor-ready
-/// `{txid: bytes(32), version, record, tx: bytes, vout?, proof?: {bump: bytes (BRC-74), header:
-/// bytes(80)}, spender?: bytes}`.
-///   - no `vout`: `chain/tx/<txid>` — its latest version and record. Mined: the BUMP that proves it
-///     on our best chain and that block's header. Lost: the proven spender's bytes, its BUMP and
-///     header. Every other word (pending, rejected, the cascade, pending after a reorg) carries no
-///     proof: it is the chain's word.
-///   - `vout`: `chain/output/<txid>.<vout>` — its latest version and record; spent, the spender's
-///     bytes. Rolled back carries nothing more.
-/// The transaction's own bytes go with each, so its receiver needs nothing stored to check a spend.
-/// null: the transaction is not held, or the output has no fact.
-pub fn statusOf(a: Allocator, r: Reader, txid: [32]u8, vout: ?u32) !?Value {
-    const raw = (try read.txBytes(r, a, txid)) orelse return null;
-    const f = (if (vout) |o| try r.latest(a, try facts.outputName(a, txid, o)) else try read.txFact(r, a, txid)) orelse return null;
-    var m: std.ArrayList(Entry) = .empty;
-    try m.appendSlice(a, &.{
-        .{ .key = "txid", .value = .{ .bytes = try a.dupe(u8, &txid) } },
-        .{ .key = "version", .value = .{ .uint = f.version } },
-        .{ .key = "record", .value = f.record },
-        .{ .key = "tx", .value = .{ .bytes = raw } },
-    });
-    if (vout) |o| {
-        try m.append(a, .{ .key = "vout", .value = .{ .uint = o } });
-        if (std.mem.eql(u8, f.record.getText("state") orelse "", "spent")) {
-            const by = facts.txOfLink(f.record.get("spentBy")) orelse return error.BadRecord;
-            try m.append(a, .{ .key = "spender", .value = .{ .bytes = (try read.txBytes(r, a, by)) orelse return error.BadRecord } });
-        }
-        return .{ .map = m.items };
-    }
-    const word = f.record.getText("status") orelse return error.BadRecord;
-    if (std.mem.eql(u8, word, "mined")) {
-        if (try proofValue(a, r, txid)) |p| try m.append(a, .{ .key = "proof", .value = p });
-    } else if (std.mem.eql(u8, word, "lost")) {
-        const by = facts.txOfLink(f.record.get("by")) orelse return error.BadRecord;
-        try m.append(a, .{ .key = "spender", .value = .{ .bytes = (try read.txBytes(r, a, by)) orelse return error.BadRecord } });
-        if (try proofValue(a, r, by)) |p| try m.append(a, .{ .key = "proof", .value = p });
-    }
-    return .{ .map = m.items };
-}
+/// Where a proof comes from: the host (the broadcaster's, recorded under its own root whatever our
+/// headers say), or a check (a follower's proof route: it passes only a proof on our best chain).
+pub const ProofFrom = enum { host, check };
 
-/// The BUMP proving `txid` on our best chain and that block's raw header, or null: not proven there.
-fn proofValue(a: Allocator, r: Reader, txid: [32]u8) !?Value {
-    const p = (try read.proofOf(r, a, txid)) orelse return null;
-    const mp = (try read.pathFor(a, r.blocks(), p.root, p.height, txid, p.pos)) orelse return null;
-    const head = (try r.get(a, &store.hashCid(.block, p.hash))) orelse return error.BadRecord;
-    return .{ .map = try a.dupe(Entry, &.{
-        .{ .key = "bump", .value = .{ .bytes = try mp.bytes(a) } },
-        .{ .key = "header", .value = .{ .bytes = head } },
-    }) };
-}
+/// What a proof came to: the part and where it proves the transaction (its height), or a refusal.
+pub const ProofOut = union(enum) { ok: struct { part: Part, height: u32 }, refused: Refusal };
 
-// ---------------------------------------------------------------- a rejection (kernel.reject)
-
-fn rejectRefusal(v: *View, txid: [32]u8) !?Refusal {
-    if (!try held(v, txid)) return .{ .status = 404, .code = "ERR_UNKNOWN", .reason = try std.fmt.allocPrint(v.a, "UnknownTransaction: {s} is not held here", .{&hdr.toHex(txid)}) };
-    if ((try read.status(v.reader(), v.a, txid)) == .proven) return .{ .status = 409, .code = "ERR_PROVEN", .reason = "Proven: the transaction is proven on our chain (a proof overrides a rejection)" };
-    if (try hasProvenDescendant(v, txid)) return .{ .status = 409, .code = "ERR_PROVEN", .reason = "Proven: a descendant of the transaction is proven on our chain" };
-    return null;
-}
-
-/// The rejection's recording at the chain instance's COMMIT: `chain/tx/<txid>` rejected, linking the
-/// signed request record (`statement`, its bytes put in the chain area), and the cascade. It relies on
-/// the status fact as read (still unproven), each header compared, every held descendant's status fact
-/// read and the output facts of the transaction (a descendant proven, or a spender added, in between
-/// refuses it).
-pub fn rejectRecord(a: Allocator, r: Reader, txid: [32]u8, reason: []const u8, statement: []const u8, statement_bytes: []const u8) !PartOut {
+/// A merkle path for a held transaction (`putProof`). Refused: not held (404), malformed, conflicting
+/// or not covering it (422); from a check, a root that is not our best chain's at its height (422,
+/// the verifier's words for a BUMP: UnknownHeader, RootMismatch).
+pub fn proof(a: Allocator, r: Reader, txid: [32]u8, mp: MerklePath, from: ProofFrom) !ProofOut {
     var v = View.init(a, r, true);
-    if (try rejectRefusal(&v, txid)) |x| return .{ .refused = x };
-    const tx = try txOf(&v, txid);
-    for (0..tx.outputs.len) |o| _ = try v.rely(try facts.outputName(a, txid, @intCast(o)));
-    try v.putBlock(statement, statement_bytes);
-    try say(&v, txid, try fieldsOf(a, .{ .rejected = .{ .reason = reason, .statement = statement } }));
-    try settle(&v);
-    return .{ .ok = try v.part() };
+    if (!try held(&v, txid)) return .{ .refused = .{ .status = 404, .code = "ERR_PROOF", .reason = try std.fmt.allocPrint(a, "UnknownTransaction: {s} is not held here", .{&hdr.toHex(txid)}) } };
+    const rec = putProof(&v, txid, mp) catch |e| return if (e == error.BadProof) .{ .refused = bad_proof } else e;
+    if (from == .check and !rec.best) {
+        const e: anyerror = if ((try read.rootAt(v.reader(), a, rec.height)) == null) error.UnknownHeader else error.RootMismatch;
+        return .{ .refused = .{ .status = 422, .code = "ERR_PROOF", .reason = try std.fmt.allocPrint(a, "{s}: {s}", .{ @errorName(e), spvWhy(e) }) } };
+    }
+    return .{ .ok = .{ .part = try v.part(), .height = rec.height } };
+}
+
+const bad_proof: Refusal = .{ .status = 422, .code = "ERR_PROOF", .reason = "BadProof: the path is malformed, conflicting, or does not cover the transaction" };
+
+/// `proof` over a path's BRC-74 bytes (the host's).
+pub fn proofBytes(a: Allocator, r: Reader, txid: [32]u8, path: []const u8, from: ProofFrom) !ProofOut {
+    var cur: usize = 0;
+    const mp = MerklePath.parseFromCursor(a, path, &cur) catch |e| return if (e == error.OutOfMemory) e else .{ .refused = bad_proof };
+    if (cur != path.len) return .{ .refused = bad_proof };
+    return proof(a, r, txid, mp, from);
+}
+
+/// `proof` over a BUMP object ({height, levels}: the BUMP type's object, a check's).
+pub fn proofObject(a: Allocator, r: Reader, txid: [32]u8, bump_obj: Value, from: ProofFrom) !ProofOut {
+    const mp = record.bumpOf(a, bump_obj) catch |e| return if (e == error.OutOfMemory) e else .{ .refused = bad_proof };
+    return proof(a, r, txid, mp, from);
+}
+
+// ---------------------------------------------------------------- a header
+
+pub const HeaderOut = union(enum) { pass: u32, refused: Refusal };
+
+/// A header's standing: passed with its height when it is our best chain's header there (memory);
+/// refused when it is not 80 bytes (400) or not our best chain's (422). Nothing written.
+pub fn header(a: Allocator, r: Reader, raw: []const u8) !HeaderOut {
+    if (raw.len != hdr.size) return .{ .refused = .{ .status = 400, .code = "ERR_HEADER", .reason = "header: malformed (not 80 bytes)" } };
+    const hash = hdr.hash(raw[0..hdr.size]);
+    const not_best: HeaderOut = .{ .refused = .{ .status = 422, .code = "ERR_HEADER", .reason = "NotBest: the header is not our best chain's" } };
+    const height = (try r.heightOf(a, hash)) orelse return not_best;
+    const at = (try r.header(a, height)) orelse return not_best;
+    const x = at.header orelse return not_best;
+    if (!std.mem.eql(u8, &x.hash, &hash)) return not_best;
+    return .{ .pass = height };
+}
+
+// ---------------------------------------------------------------- the reads the host's messages take
+
+/// The BUMP (BRC-74 bytes) proving `txid` on our best chain (its `chain/proof/tx/<txid>`), or null:
+/// not proven there.
+pub fn bump(a: Allocator, r: Reader, txid: [32]u8) !?[]u8 {
+    const p = (try read.provenAt(r, a, txid)) orelse return null;
+    return try record.bumpWire(a, p.record);
+}
+
+/// The Atomic BEEF of the transaction proven on our best chain that spends `txid:vout` (its
+/// `chain/spend/<txid>.<vout>`): that transaction with its BUMP (read.beefOf), or null: none.
+pub fn spendBeef(a: Allocator, r: Reader, txid: [32]u8, vout: u32) !?[]const u8 {
+    const by = (try read.provenSpender(r, a, txid, vout)) orelse return null;
+    return read.beefOf(r, a, by);
 }
