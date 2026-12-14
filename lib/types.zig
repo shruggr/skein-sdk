@@ -13,8 +13,9 @@
 //!                                                     (links replaced by what they hold), and the
 //!                                                     IDs it resolved, in the type's order
 //!
-//! A typed fact's `map` gets the bytes the program gave, no headers. The kernel checks that
-//! `hydrate` of what `map` answered gives the bytes it was handed, byte for byte.
+//! A typed fact's `map` gets the bytes the program gave, no headers. The kernel checks each block's
+//! hash against its CID; that `hydrate` of what `map` answered gives the bytes back (lossless) is the
+//! type module's own test, not the kernel's.
 //!
 //!   pub fn main() u8 {
 //!       return types.module(.{ .map = map, .hydrate = hydrate });

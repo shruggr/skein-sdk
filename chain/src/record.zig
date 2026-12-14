@@ -3,7 +3,7 @@
 //! transaction stored once as its `bitcoin-tx` block (CID = txid), the merkle nodes each BUMP reveals as
 //! `bitcoin-tx` blocks of 64 bytes, and this pointer record — no raw block. What the chain finds of a
 //! BEEF (which header a BUMP's root is, which transactions it proves there) is the chain's own facts
-//! (`chain/proof/<root>/<txid>`, the status record linking `chain/header/<height>`), never this shape.
+//! (`chain/proof/tx/<txid>`, `chain/proof/root/<root>/<txid>`: the BUMP record below), never this shape.
 //!
 //! The envelope is not BEEF (#146). Where the bytes were (an http body) the BEEF type stores the
 //! envelope, a map beside the link to the pointer record:
@@ -47,6 +47,11 @@
 //! (lossless, what a signature covered stays reconstructible); `beefOf` the BEEF a record stands for,
 //! no envelope; `parsed` the same bytes through `beef.parse`; `restore` every envelope in a value put
 //! back as its bytes.
+//!
+//! THE BUMP RECORD is one BUMP (BRC-74) as a block of its own, the pointer record's `bumps` entry
+//! shape — {height, root: <bitcoin-tx CID>, levels} — its nodes the `bitcoin-tx` blocks it reveals. The
+//! BUMP type stores a bare BUMP so (`takeBump`); the chain's proof facts link it. Its object is
+//! {height, levels} (the BEEF object's bump entry); its wire bytes `bumpWire`.
 const std = @import("std");
 const bsvz = @import("bsvz");
 const cbor = @import("cbor.zig");
@@ -129,26 +134,7 @@ pub fn pointerRecord(a: Allocator, b: beef.Beef, checked: []const Checked) !Valu
         };
     }
     const bumps = try a.alloc(Value, b.bumps.len);
-    for (b.bumps, bumps, checked) |p, *v, ck| {
-        const levels = try a.alloc(Value, p.path.len);
-        for (p.path, levels) |level, *lv| {
-            const leaves = try a.alloc(Value, level.len);
-            for (level, leaves) |l, *x| {
-                const flags: u64 = @as(u64, @intFromBool(l.duplicate orelse false)) | @as(u64, @intFromBool(l.txid orelse false)) << 1;
-                x.* = .{ .map = try a.dupe(cbor.Entry, &.{
-                    .{ .key = "offset", .value = .{ .uint = l.offset } },
-                    .{ .key = "flags", .value = .{ .uint = flags } },
-                    .{ .key = "hash", .value = if (l.hash) |h| try txLink(a, h.bytes) else .null },
-                }) };
-            }
-            lv.* = .{ .array = leaves };
-        }
-        v.* = .{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "height", .value = .{ .uint = p.block_height } },
-            .{ .key = "root", .value = .{ .cid = try a.dupe(u8, &merkle.nodeCid(ck.root)) } },
-            .{ .key = "levels", .value = .{ .array = levels } },
-        }) };
-    }
+    for (b.bumps, bumps, checked) |p, *v, ck| v.* = try bumpRecord(a, p, ck.root);
     return .{ .map = try a.dupe(cbor.Entry, &.{
         .{ .key = "kind", .value = .{ .text = "beef" } },
         .{ .key = "version", .value = .{ .uint = if (b.version == beef.V1) 1 else 2 } },
@@ -158,7 +144,86 @@ pub fn pointerRecord(a: Allocator, b: beef.Beef, checked: []const Checked) !Valu
     }) };
 }
 
-/// A pointer record's BUMP (an entry of its `bumps`) as a merkle path, in its wire order.
+/// THE BUMP RECORD of a merkle path whose tree has root `root` (merkle.reveal): {height, root,
+/// levels} — a pointer record's `bumps` entry, and the block the chain's proof facts link.
+pub fn bumpRecord(a: Allocator, p: MerklePath, root: [32]u8) !Value {
+    const levels = try a.alloc(Value, p.path.len);
+    for (p.path, levels) |level, *lv| {
+        const leaves = try a.alloc(Value, level.len);
+        for (level, leaves) |l, *x| {
+            const flags: u64 = @as(u64, @intFromBool(l.duplicate orelse false)) | @as(u64, @intFromBool(l.txid orelse false)) << 1;
+            x.* = .{ .map = try a.dupe(cbor.Entry, &.{
+                .{ .key = "offset", .value = .{ .uint = l.offset } },
+                .{ .key = "flags", .value = .{ .uint = flags } },
+                .{ .key = "hash", .value = if (l.hash) |h| try txLink(a, h.bytes) else .null },
+            }) };
+        }
+        lv.* = .{ .array = leaves };
+    }
+    return .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "height", .value = .{ .uint = p.block_height } },
+        .{ .key = "root", .value = .{ .cid = try a.dupe(u8, &merkle.nodeCid(root)) } },
+        .{ .key = "levels", .value = .{ .array = levels } },
+    }) };
+}
+
+/// A BUMP's stored form: its record (a value), the record's CID, and the blocks — the record's own
+/// block, then the nodes the path reveals — each once; its root (internal order).
+pub const BumpStored = struct { record: Value, cid: []const u8, root: [32]u8, blocks: []const Block };
+
+/// The BUMP record of a merkle path and its blocks. error.BadProof: a path malformed or whose nodes
+/// conflict (merkle.reveal).
+pub fn bumpStored(a: Allocator, p: MerklePath) !BumpStored {
+    const rev = merkle.reveal(a, p) catch |e| return if (e == error.OutOfMemory) e else error.BadProof;
+    const rec = try bumpRecord(a, p, rev.root);
+    const bytes = try cbor.encode(a, rec);
+    const cid = try a.dupe(u8, &cbor.cidOf(bytes));
+    var blocks: std.ArrayList(Block) = .empty;
+    try blocks.append(a, .{ .cid = cid, .bytes = bytes });
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (rev.nodes) |n| {
+        const c = try a.dupe(u8, &merkle.nodeCid(n.hash));
+        if ((try seen.getOrPut(a, c)).found_existing) continue;
+        try blocks.append(a, .{ .cid = c, .bytes = try a.dupe(u8, &n.bytes) });
+    }
+    return .{ .record = rec, .cid = cid, .root = rev.root, .blocks = blocks.items };
+}
+
+/// A BUMP record's object: {height, levels} (the BEEF object's bump entry).
+pub fn bumpObject(a: Allocator, rec: Value) !Value {
+    return .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "height", .value = rec.get("height") orelse return error.NotARecord },
+        .{ .key = "levels", .value = rec.get("levels") orelse return error.NotARecord },
+    }) };
+}
+
+/// A BUMP record's (or a BUMP object's) wire bytes (BRC-74).
+pub fn bumpWire(a: Allocator, rec: Value) ![]u8 {
+    return (try bumpOf(a, rec)).bytes(a);
+}
+
+/// `takeBump`'s refusal of bytes that are no BUMP, or a BUMP whose nodes do not make one tree.
+pub const BAD_BUMP = "BadProof: the BUMP is malformed, or its nodes conflict";
+/// `takeBump`'s refusal of a BUMP its record does not give back byte for byte.
+pub const NOT_CANONICAL_BUMP = "NotCanonical: the BUMP is not in its canonical encoding (a varint not minimal, or flags beyond BRC-74's two bits): the sender re-encodes it";
+
+pub const BumpTaken = union(enum) { ok: struct { path: MerklePath, stored: BumpStored }, refused: Refusal };
+
+/// THE BUMP TYPE'S MAP: a BUMP's wire bytes (BRC-74, the whole body) taken apart into its record and
+/// blocks (`bumpStored`), pure. Refused (400 ERR_PROOF): bytes that do not parse as one BUMP or whose
+/// nodes conflict (BAD_BUMP); a BUMP its record does not give back byte for byte (NOT_CANONICAL_BUMP).
+pub fn takeBump(a: Allocator, bytes: []const u8) !BumpTaken {
+    const bad: BumpTaken = .{ .refused = .{ .status = 400, .code = "ERR_PROOF", .reason = BAD_BUMP } };
+    var cur: usize = 0;
+    const p = MerklePath.parseFromCursor(a, bytes, &cur) catch |e| return if (e == error.OutOfMemory) e else bad;
+    if (cur != bytes.len) return bad;
+    const s = bumpStored(a, p) catch |e| return if (e == error.BadProof) bad else e;
+    if (!std.mem.eql(u8, try bumpWire(a, s.record), bytes)) return .{ .refused = .{ .status = 400, .code = "ERR_PROOF", .reason = NOT_CANONICAL_BUMP } };
+    return .{ .ok = .{ .path = p, .stored = s } };
+}
+
+/// A pointer record's BUMP (an entry of its `bumps`, a BUMP record, or a BUMP object) as a merkle
+/// path, in its wire order.
 pub fn bumpOf(a: Allocator, bump: Value) !MerklePath {
     const height = std.math.cast(u32, bump.getUint("height") orelse return error.NotARecord) orelse return error.NotARecord;
     const levels = bump.getArray("levels") orelse return error.NotARecord;

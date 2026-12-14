@@ -1,5 +1,6 @@
 //! The BEEF type's tests (types/beef/beef.zig), natively: map → the stored envelope and its blocks,
-//! hydrate → the wire bytes back exactly, the object, the pointer record's ID; refusals with the
+//! hydrate → the wire bytes back exactly, the object, the pointer record's ID and each transaction's;
+//! refusals with the
 //! existing codes and texts; the object's conversions.
 const std = @import("std");
 const cbor = @import("cbor");
@@ -56,7 +57,7 @@ fn hydrateIn(a: Allocator, m: Value) !Value {
 
 const spec = .{ .map = beef.map, .hydrate = beef.hydrate };
 
-test "beef type: map gives the stored envelope (form, beef, txid; subject for an enveloped form) and the blocks — the pointer record (no block, no proves), each transaction, each merkle node; hydrate gives the bytes back exactly, the object, the pointer record's ID" {
+test "beef type: map gives the stored envelope (form, beef, txid; subject for an enveloped form) and the blocks — the pointer record (no block, no proves), each transaction, each merkle node; hydrate gives the bytes back exactly, the object, the pointer record's ID and each transaction's" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -83,7 +84,11 @@ test "beef type: map gives the stored envelope (form, beef, txid; subject for an
         // hydrate: the bytes exactly, the object, the pointer record.
         const h = try types.answer(spec, a, try hydrateIn(a, m));
         try testing.expectEqualSlices(u8, wire, Value.bytesOf(h.get("bytes")).?);
-        try testing.expectEqualSlices(u8, pointer, Value.cidOf(h.get("ids").?.array[0]).?);
+        // The ids: the pointer record, then each transaction the object resolved (here the one).
+        const ids = h.get("ids").?.array;
+        try testing.expectEqual(@as(usize, 2), ids.len);
+        try testing.expectEqualSlices(u8, pointer, Value.cidOf(ids[0]).?);
+        try testing.expectEqualSlices(u8, &chain.store.hashCid(.tx, w.txid), Value.cidOf(ids[1]).?);
         const obj = h.get("object").?;
         try testing.expectEqualStrings(form, Value.str(obj.get("form")).?);
         try testing.expectEqualSlices(u8, w.tx, Value.bytesOf(obj.get("txs").?.array[0]).?);

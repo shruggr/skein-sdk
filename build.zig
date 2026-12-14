@@ -35,14 +35,19 @@
 //              shape (chain/src/record.zig); built as the type module `beef`
 //              (artifact: beef.wasm, always ReleaseSafe) named by `beef_name`;
 //              with the chain module only
+//   bump       the BUMP type: one BUMP (BRC-74) as the chain package's BUMP     types/bump/bump.zig
+//              record; the type module `bump` (bump.wasm) named by `bump_name`
+//   header     the header type: one block header (80 bytes), kept as its      types/header/header.zig
+//              bytes; the type module `header` (header.wasm) named by
+//              `header_name`
 //   app        an app's installed manifest, `<app>/app/etc/app.json` by path  lib/app.zig
 //              (imports cbor, sk, dagjson)
 //   chain      the chain library and the chain module: headers and the       chain/src/lib.zig
 //              networks' rules, merkle paths, BEEF, SPV, the envelope and
 //              pointer record, the chain's facts, the read interface, and the
-//              module's methods (`module`: headers, follow-on, proof, the
-//              check `kernel.beef`, the rejection (`kernel.reject`) and their
-//              recordings)
+//              module's methods (`module`: headers, proof, header, the BEEF
+//              check and its recording, and the reads the host's messages
+//              take: bump, spendBeef)
 //              (shruggr/skein#78; plan-chain-module.md; over bsvz)
 //   wallet     the wallet library over `chain` (re-exported under the same    wallet/src/lib.zig
 //              names): BRC-29 and the BRC-100 wire frames (over bsvz)
@@ -108,6 +113,18 @@ pub fn build(b: *std.Build) void {
     const btests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("types/beef/test.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "chain", .module = chain }, .{ .name = "beef", .module = beef_type } } }) });
     test_step.dependOn(&b.addRunArtifact(btests).step);
 
+    // The BUMP and header type modules and their names (types/bump, types/header over the chain
+    // package).
+    inline for (.{ "bump", "header" }) |tname| {
+        const wasm = typeModule(b, tname, "types/" ++ tname ++ "/main.zig");
+        b.installArtifact(wasm);
+        b.step(tname, "the " ++ tname ++ " type module: zig-out/bin/" ++ tname ++ ".wasm").dependOn(&b.addInstallArtifact(wasm, .{}).step);
+        _ = b.addModule(tname ++ "_name", .{ .root_source_file = typeName(b, wasm) });
+        const tmod = b.createModule(.{ .root_source_file = b.path("types/" ++ tname ++ "/" ++ tname ++ ".zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "chain", .module = chain } } });
+        const ttests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("types/" ++ tname ++ "/test.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "cbor", .module = c.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "chain", .module = chain }, .{ .name = tname, .module = tmod } } }) });
+        test_step.dependOn(&b.addRunArtifact(ttests).step);
+    }
+
     if (!with_wallet) return;
     const wallet = walletModule(b, "wallet/src/lib.zig", target, optimize, c.mst, chain);
     b.modules.put(b.graph.arena, "wallet", wallet) catch @panic("OOM");
@@ -142,13 +159,15 @@ fn typeModule(b: *std.Build, name: []const u8, root: []const u8) *std.Build.Step
     const brc33 = b.createModule(.{ .root_source_file = b.path("lib/brc33.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "dagjson", .module = dagjson }, .{ .name = "types", .module = types } } });
     const chain = chainModule(b, "chain/src/lib.zig", wasi, .ReleaseSafe, w.mst);
     const beef = b.createModule(.{ .root_source_file = b.path("types/beef/beef.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "chain", .module = chain } } });
+    const bump = b.createModule(.{ .root_source_file = b.path("types/bump/bump.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "chain", .module = chain } } });
+    const header = b.createModule(.{ .root_source_file = b.path("types/header/header.zig"), .target = wasi, .optimize = .ReleaseSafe, .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "chain", .module = chain } } });
     return b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
         .root_source_file = b.path(root),
         .target = wasi,
         .optimize = .ReleaseSafe,
         .single_threaded = true,
         .strip = true,
-        .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "brc33", .module = brc33 }, .{ .name = "beef", .module = beef } },
+        .imports = &.{ .{ .name = "cbor", .module = w.cbor }, .{ .name = "sk", .module = sk }, .{ .name = "types", .module = types }, .{ .name = "brc33", .module = brc33 }, .{ .name = "beef", .module = beef }, .{ .name = "bump", .module = bump }, .{ .name = "header", .module = header } },
     }) });
 }
 
